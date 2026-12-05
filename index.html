@@ -14,7 +14,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&display=swap" rel="stylesheet">
 </head>
 <body>
 
@@ -41,6 +41,19 @@
       </div>
 
       <div class="topbar-right">
+        <button type="button" class="icon-hit-btn is-hidden" id="openSearchBtn" aria-label="Buscar en la lectura" title="Buscar en la lectura (/)">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="9" cy="9" r="5.5"/>
+            <path d="M13.2 13.2L17 17"/>
+          </svg>
+        </button>
+
+        <button type="button" class="icon-hit-btn is-hidden" id="toggleBookmarkBtn" aria-label="Guardar o quitar marcador en esta posición" title="Marcar posición actual">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path class="bookmark-icon-path" d="M5.5 3.5A1.5 1.5 0 0 1 7 2h6a1.5 1.5 0 0 1 1.5 1.5v14l-4.5-3.2L5.5 17.5v-14Z"/>
+          </svg>
+        </button>
+
         <button type="button" class="icon-hit-btn is-hidden" id="openTypoBtn" aria-label="Apariencia de lectura" title="Tema y tipografía">
           <span class="aa-glyph" aria-hidden="true">Aa</span>
         </button>
@@ -63,6 +76,29 @@
       <div class="reading-progress-bar" id="readingProgressBar"></div>
     </div>
   </header>
+
+  <!-- Barra compacta de búsqueda dentro del documento -->
+  <div class="doc-search-bar is-hidden" id="docSearchBar" role="search" data-reader-ui="1" data-ct-keep-original="1">
+    <div class="doc-search-inner">
+      <input
+        type="search"
+        id="docSearchInput"
+        class="doc-search-input"
+        placeholder="Buscar en esta lectura…"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="off"
+        spellcheck="false"
+        enterkeyhint="search"
+      >
+      <span class="doc-search-count" id="docSearchCount" aria-live="polite">0/0</span>
+      <div class="doc-search-nav">
+        <button type="button" class="doc-search-btn" id="docSearchPrevBtn" aria-label="Coincidencia anterior" title="Anterior (Shift+Enter)">↑</button>
+        <button type="button" class="doc-search-btn" id="docSearchNextBtn" aria-label="Siguiente coincidencia" title="Siguiente (Enter)">↓</button>
+      </div>
+      <button type="button" class="doc-search-btn is-close" id="docSearchCloseBtn" aria-label="Cerrar búsqueda" title="Cerrar (Esc)">✕</button>
+    </div>
+  </div>
 
   <!-- Pantalla principal: Bandeja de entrada unificada + Biblioteca reciente en la 1ª vista -->
   <section class="home-hub" id="homeHub" data-reader-ui="1" data-ct-keep-original="1">
@@ -119,7 +155,7 @@
         </span>
         <span class="file-strip-copy">
           <strong>Abrir archivo local o ZIP OCR</strong>
-          <small>.zip con imágenes · .md · .txt · .html <span class="pdf-tag">· PDF pronto</span></small>
+          <small>.zip con imágenes · .md · .txt · .html</small>
         </span>
       </label>
       <input
@@ -168,10 +204,11 @@
 
     <h1 class="reader-lead-title" id="readerLeadTitle"></h1>
     <article class="reader-article" id="readerArticle"></article>
+    <div class="reader-overlayer" id="readerOverlayer" aria-hidden="true" data-reader-ui="1" data-ct-keep-original="1"></div>
   </main>
 
   <!-- Cápsula táctil inferior flotante (cabe holgada incluso en 320px–331px) -->
-  <nav class="reader-dock is-hidden" id="readerDock" aria-label="Controles de traducción" data-reader-ui="1" data-ct-keep-original="1">
+  <nav class="reader-dock is-hidden" id="readerDock" aria-label="Controles de traducción y estudio" data-reader-ui="1" data-ct-keep-original="1">
     <div class="dock-segmented" id="dblTapSegmented" role="group" aria-label="Modo de doble toque">
       <span class="dock-seg-thumb" id="dockSegThumb" aria-hidden="true"></span>
       <button type="button" class="dock-seg-btn is-active" data-dbl-mode="word" id="modeWordBtn">Palabra</button>
@@ -189,21 +226,86 @@
       <span>1⇄2</span>
     </button>
 
-    <button type="button" class="dock-action-btn is-hidden" id="openTocBtn" aria-label="Índice del documento" title="Índice de capítulos">
-      <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
-        <path d="M6 4.5h9.5M6 9h9.5M6 13.5h9.5M2.5 4.5h.01M2.5 9h.01M2.5 13.5h.01"/>
+    <button type="button" class="dock-action-btn dock-study-btn" id="openStudyBtn" aria-label="Cuaderno de subrayados, notas, marcadores e índice" title="Subrayados, notas, marcadores e índice">
+      <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3.5 3.5h11M3.5 8.5h7.5M3.5 13.5h6"/>
+        <path d="M13.5 9.5l1.8 1.8-3.3 3.3H10.2v-1.8l3.3-3.3Z"/>
       </svg>
+      <span class="dock-study-badge is-hidden" id="studyCountBadge">0</span>
     </button>
   </nav>
 
-  <!-- Píldora flotante de selección de texto -->
+  <!-- Píldora flotante de selección de texto, subrayado y edición -->
   <div class="selection-pill is-hidden" id="selectionPill" data-mode="selection" data-reader-ui="1" data-ct-keep-original="1">
-    <span data-pill-group="select" class="selection-pill-group">
+    <div class="selection-pill-row" data-pill-group="select">
       <button type="button" data-pill-action="translate">Traducir</button>
       <button type="button" data-pill-action="sentence" title="Expandir y traducir la oración completa">Oración</button>
       <button type="button" data-pill-action="focus" title="Abrir Texto en foco">Foco</button>
-    </span>
+    </div>
+
+    <div class="selection-pill-divider" data-pill-group="annotate" aria-hidden="true"></div>
+
+    <div class="selection-pill-row is-annotate-row" data-pill-group="annotate">
+      <div class="pill-color-swatches" role="group" aria-label="Subrayar con color">
+        <button type="button" class="pill-color-dot is-amber" data-hl-color="amber" aria-label="Subrayar en ámbar" title="Subrayar (Ámbar)"></button>
+        <button type="button" class="pill-color-dot is-green" data-hl-color="green" aria-label="Subrayar en salvia" title="Subrayar (Salvia)"></button>
+        <button type="button" class="pill-color-dot is-blue" data-hl-color="blue" aria-label="Subrayar en cobalto" title="Subrayar (Cobalto 1409)"></button>
+        <button type="button" class="pill-color-dot is-pink" data-hl-color="pink" aria-label="Subrayar en rosa" title="Subrayar (Rosa Tecté)"></button>
+      </div>
+      <button type="button" class="pill-note-trigger" data-pill-action="note" title="Subrayar y escribir una nota">✎ Nota</button>
+    </div>
+
+    <div class="selection-pill-row is-edit-hl-row" data-pill-group="edit-hl">
+      <div class="pill-color-swatches" role="group" aria-label="Cambiar color de subrayado">
+        <button type="button" class="pill-color-dot is-amber" data-hl-color="amber" aria-label="Color ámbar" title="Ámbar"></button>
+        <button type="button" class="pill-color-dot is-green" data-hl-color="green" aria-label="Color salvia" title="Salvia"></button>
+        <button type="button" class="pill-color-dot is-blue" data-hl-color="blue" aria-label="Color cobalto" title="Cobalto 1409"></button>
+        <button type="button" class="pill-color-dot is-pink" data-hl-color="pink" aria-label="Color rosa" title="Rosa Tecté"></button>
+      </div>
+      <button type="button" class="pill-note-trigger" data-pill-action="edit-note">✎ Nota</button>
+      <button type="button" class="pill-danger-trigger" data-pill-action="delete-hl" aria-label="Eliminar subrayado" title="Eliminar subrayado">✕</button>
+    </div>
+
     <button type="button" data-pill-action="revert" title="Restaurar texto original">↺ Revertir</button>
+  </div>
+
+  <!-- Editor flotante de nota personal (estética arquitectónica 1409) -->
+  <div class="note-modal" id="noteEditorModal" data-open="false" aria-hidden="true" role="dialog" aria-labelledby="noteModalTitle" data-reader-ui="1" data-ct-keep-original="1">
+    <div class="note-modal-ear">
+      <span id="noteModalTitle">Nota de lectura</span>
+      <span class="note-modal-badge">1409</span>
+    </div>
+    <div class="note-modal-card">
+      <blockquote class="note-modal-quote" id="noteModalQuote"></blockquote>
+
+      <div class="note-modal-colors" id="noteModalColors" role="group" aria-label="Color del subrayado">
+        <span class="note-modal-color-label">Color</span>
+        <div class="note-modal-swatch-row">
+          <button type="button" class="pill-color-dot is-amber" data-modal-color="amber" aria-label="Ámbar"></button>
+          <button type="button" class="pill-color-dot is-green" data-modal-color="green" aria-label="Salvia"></button>
+          <button type="button" class="pill-color-dot is-blue" data-modal-color="blue" aria-label="Cobalto"></button>
+          <button type="button" class="pill-color-dot is-pink" data-modal-color="pink" aria-label="Rosa"></button>
+        </div>
+      </div>
+
+      <div class="note-stacked-field">
+        <label class="note-field-badge" for="noteModalTextarea">Tu comentario</label>
+        <textarea
+          id="noteModalTextarea"
+          class="note-field-textarea"
+          rows="4"
+          placeholder="Escribe tu reflexión, vocabulario o apunte sobre este pasaje…"
+        ></textarea>
+      </div>
+
+      <div class="note-modal-actions">
+        <button type="button" class="note-btn-danger" id="noteModalDeleteBtn">Borrar subrayado</button>
+        <div class="note-modal-actions-right">
+          <button type="button" class="note-btn-ghost" id="noteModalCancelBtn">Cancelar</button>
+          <button type="button" class="note-btn-primary" id="noteModalSaveBtn">Guardar</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- Scrim compartido con opacidad enlazada al arrastre 1:1 -->
@@ -216,7 +318,7 @@
     </div>
     <div class="typo-body">
       <div class="typo-row">
-        <span class="typo-row-label"> Papel</span>
+        <span class="typo-row-label">Papel</span>
         <div class="typo-seg" id="themeSeg">
           <button type="button" data-theme-val="light" class="is-active">Claro</button>
           <button type="button" data-theme-val="sepia">Sepia</button>
@@ -256,7 +358,7 @@
     <iframe class="popup-iframe" id="popupIframe" title="Extensión 1409"></iframe>
   </div>
 
-  <!-- Hoja deslizable para Mi vocabulario, Opciones, Biblioteca e Índice -->
+  <!-- Hoja deslizable para Cuaderno (Notas, Marcadores, Índice), Mi vocabulario, Opciones y Biblioteca -->
   <aside class="sheet-panel" id="sheetPanel" data-open="false" aria-hidden="true" data-reader-ui="1" data-ct-keep-original="1">
     <div class="sheet-drag-zone" id="sheetDragHandle">
       <span class="sheet-grabber" aria-hidden="true"></span>

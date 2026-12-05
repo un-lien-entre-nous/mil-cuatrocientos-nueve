@@ -1,7 +1,6 @@
 /**
  * mobile-gestures.ts — Capa ergonómica táctil y de selección rápida que conecta
- * los gestos de iPhone / Android y escritorio a los motores de 1409 con cero
- * disparos duplicados:
+ * los gestos de iPhone / Android y escritorio a los motores de 1409 y de estudio:
  *
  *  1. Doble toque instantáneo (sin retrasos artificiales de triple-tap):
  *     - Modo «Palabra»: traduce ÚNICAMENTE la ocurrencia tocada (`translateWordAtPoint`).
@@ -9,10 +8,11 @@
  *     - Bloqueo cruzado touch ↔ dblclick para que un doble toque jamás dispare
  *       una segunda traducción sobre otra ocurrencia repetida de la misma palabra.
  *  2. Píldora flotante al seleccionar texto (1 palabra, frase, oración o párrafos):
- *     - «Traducir»: traduce exactamente la ocurrencia/rango seleccionado.
- *     - «Oración»: expande la selección a la oración completa y la traduce.
- *     - «Foco»: abre `Texto en foco` con controles táctiles superiores.
- *  3. Pulsación larga sobre una traducción activa: muestra «↺ Revertir».
+ *     - Fila 1409: «Traducir» · «Oración» · «Foco»
+ *     - Fila Estudio: 4 colores de subrayado en 1 toque + «✎ Nota»
+ *  3. Toque/clic simple sobre un pasaje subrayado: abre edición rápida (cambiar color,
+ *     editar/añadir nota o eliminar subrayado) sin interferir con el doble toque.
+ *  4. Pulsación larga sobre una traducción activa: muestra «↺ Revertir».
  */
 
 import { CONTAINER_SELECTOR } from '~/core/config';
@@ -37,6 +37,8 @@ import {
 import { showPageNotice } from '~/page/view/page-badge';
 import { selectedRange } from '~/page/view/selection';
 
+import type { HighlightColor, HighlightRecord } from './annotations-store';
+import { readPreferredHighlightColor } from './annotations-store';
 import { expandRangeToSentence, findSentenceRangeAtPoint } from './sentence-expander';
 
 export type DoubleTapMode = 'word' | 'sentence';
@@ -50,6 +52,7 @@ export interface MobileGesturesController {
   translateCurrentSelection: () => Promise<void>;
   translateExpandedSentence: () => Promise<void>;
   openFocusOnSelection: () => void;
+  openHighlightPillForRecord: (record: HighlightRecord, rect: DOMRect) => void;
   hideSelectionPill: () => void;
 }
 
@@ -236,18 +239,48 @@ export function installMobileGestures(opts: {
   pillEl: HTMLElement;
   getConfig: () => AppConfig;
   onDoubleTapModeChange?: (mode: DoubleTapMode) => void;
+  onHighlightSelection?: (range: Range, color: HighlightColor) => void;
+  onNoteSelection?: (range: Range, anchorRect: DOMRect) => void;
+  findHighlightAtPoint?: (
+    clientX: number,
+    clientY: number,
+  ) => { record: HighlightRecord; rect: DOMRect } | null;
+  onChangeHighlightColor?: (highlightId: string, color: HighlightColor) => void;
+  onEditHighlightNote?: (highlightId: string, anchorRect: DOMRect) => void;
+  onDeleteHighlight?: (highlightId: string) => void;
 }): MobileGesturesController {
-  const { articleEl, pillEl, getConfig, onDoubleTapModeChange } = opts;
+  const {
+    articleEl,
+    pillEl,
+    getConfig,
+    onDoubleTapModeChange,
+    onHighlightSelection,
+    onNoteSelection,
+    findHighlightAtPoint,
+    onChangeHighlightColor,
+    onEditHighlightNote,
+    onDeleteHighlight,
+  } = opts;
+
   let doubleTapMode: DoubleTapMode = readSavedDoubleTapMode();
   let savedSelectionRange: Range | null = null;
   let revertTargetContainer: HTMLElement | null = null;
+  let activeHighlightTarget: { record: HighlightRecord; rect: DOMRect } | null = null;
   let pillTimer: ReturnType<typeof setTimeout> | undefined;
+  let singleTapHlTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Bloqueos anti-doble-disparo entre eventos táctiles y dblclick sintético del navegador
   let lastTouchInteractionAt = 0;
   let lastDispatchedGestureAt = 0;
 
   installFocusModalTouchToolbar();
+
+  const cancelPendingSingleTapCheck = (): void => {
+    if (singleTapHlTimer !== undefined) {
+      clearTimeout(singleTapHlTimer);
+      singleTapHlTimer = undefined;
+    }
+  };
 
   document.addEventListener(
     'dblclick',
@@ -260,10 +293,18 @@ export function installMobileGestures(opts: {
     true,
   );
 
+  const syncPillColorDots = (activeColor?: HighlightColor): void => {
+    const chosen = activeColor ?? readPreferredHighlightColor();
+    for (const dot of pillEl.querySelectorAll<HTMLButtonElement>('button[data-hl-color]')) {
+      dot.classList.toggle('is-selected', dot.dataset.hlColor === chosen);
+    }
+  };
+
   const hideSelectionPill = (): void => {
     pillEl.classList.add('is-hidden');
     pillEl.dataset.mode = 'selection';
     revertTargetContainer = null;
+    activeHighlightTarget = null;
   };
 
   const positionPillNearRect = (rect: DOMRect): void => {
@@ -272,8 +313,8 @@ export function installMobileGestures(opts: {
     pillEl.classList.remove('is-hidden');
 
     const pillRect = pillEl.getBoundingClientRect();
-    const pw = Math.min(pillRect.width || 244, vw - 16);
-    const ph = pillRect.height || 42;
+    const pw = Math.min(pillRect.width || 248, vw - 16);
+    const ph = pillRect.height || 68;
 
     // En iOS Safari el menú nativo (Copiar/Buscar) sale ARRIBA de la selección;
     // colocar nuestra píldora DEBAJO evita colisiones, incluso a 125% de zoom (331px).
@@ -281,12 +322,25 @@ export function installMobileGestures(opts: {
     const preferBelow = rect.bottom + ph + 14 < vh - safeBottomReserve;
     const top = preferBelow
       ? Math.min(vh - ph - safeBottomReserve, rect.bottom + 10)
-      : Math.max(60, rect.top - ph - 10);
+      : Math.max(58, rect.top - ph - 10);
     const centerX = rect.left + rect.width / 2;
     const left = Math.max(8, Math.min(vw - pw - 8, centerX - pw / 2));
 
     pillEl.style.top = `${Math.round(top)}px`;
     pillEl.style.left = `${Math.round(left)}px`;
+  };
+
+  const openHighlightPillForRecord = (record: HighlightRecord, rect: DOMRect): void => {
+    activeHighlightTarget = { record, rect };
+    revertTargetContainer = null;
+    pillEl.dataset.mode = 'highlight';
+    syncPillColorDots(record.color);
+
+    const editNoteBtn = pillEl.querySelector<HTMLButtonElement>('[data-pill-action="edit-note"]');
+    if (editNoteBtn) {
+      editNoteBtn.textContent = record.note.trim() ? '✎ Editar nota' : '✎ Nota';
+    }
+    positionPillNearRect(rect);
   };
 
   const updatePillFromSelection = (): void => {
@@ -298,7 +352,7 @@ export function installMobileGestures(opts: {
 
     const sel = getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
-      if (pillEl.dataset.mode !== 'revert') {
+      if (pillEl.dataset.mode !== 'revert' && pillEl.dataset.mode !== 'highlight') {
         hideSelectionPill();
       }
       return;
@@ -322,14 +376,17 @@ export function installMobileGestures(opts: {
     }
 
     const text = range.toString().trim();
-    if (!text || !/\p{L}/u.test(text)) {
+    if (!text || !/\p{L}|\p{N}/u.test(text)) {
       hideSelectionPill();
       return;
     }
 
+    cancelPendingSingleTapCheck();
     savedSelectionRange = range.cloneRange();
     revertTargetContainer = null;
+    activeHighlightTarget = null;
     pillEl.dataset.mode = inFocus ? 'focus-selection' : 'selection';
+    syncPillColorDots();
 
     const rect = range.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) {
@@ -364,8 +421,11 @@ export function installMobileGestures(opts: {
     'scroll',
     () => {
       if (!pillEl.classList.contains('is-hidden')) {
-        if (pillEl.dataset.mode === 'revert') hideSelectionPill();
-        else scheduleSelectionCheck(70);
+        if (pillEl.dataset.mode === 'revert' || pillEl.dataset.mode === 'highlight') {
+          hideSelectionPill();
+        } else {
+          scheduleSelectionCheck(70);
+        }
       }
     },
     { passive: true },
@@ -416,6 +476,7 @@ export function installMobileGestures(opts: {
     'touchstart',
     (e) => {
       lastTouchInteractionAt = Date.now();
+      cancelPendingSingleTapCheck();
       if (e.touches.length !== 1) {
         if (longPressTimer !== undefined) clearTimeout(longPressTimer);
         return;
@@ -426,9 +487,14 @@ export function installMobileGestures(opts: {
 
       if (longPressTimer !== undefined) clearTimeout(longPressTimer);
       if (existingContainer) {
+        const touch = e.touches[0]!;
+        const tx = touch.clientX;
+        const ty = touch.clientY;
         longPressTimer = setTimeout(() => {
           if (touchMoved || !existingContainer.isConnected) return;
           revertTargetContainer = existingContainer;
+          const hitHl = findHighlightAtPoint?.(tx, ty) ?? null;
+          activeHighlightTarget = hitHl;
           pillEl.dataset.mode = 'revert';
           positionPillNearRect(existingContainer.getBoundingClientRect());
         }, 480);
@@ -442,6 +508,7 @@ export function installMobileGestures(opts: {
     () => {
       touchMoved = true;
       if (longPressTimer !== undefined) clearTimeout(longPressTimer);
+      cancelPendingSingleTapCheck();
     },
     { passive: true },
   );
@@ -478,19 +545,70 @@ export function installMobileGestures(opts: {
 
       if (tapCount === 2) {
         tapCount = 0;
+        cancelPendingSingleTapCheck();
         e.preventDefault(); // Suprime zoom y dblclick sintético del navegador móvil
         if (doubleTapMode === 'sentence') {
           void translateSentenceAt(touch.clientX, touch.clientY);
         } else {
           void translateWordAt(touch.clientX, touch.clientY);
         }
+        return;
+      }
+
+      // Toque simple: tras expirar la ventana de doble toque, comprobar si cayó sobre un subrayado
+      if (findHighlightAtPoint && !target.closest('a[href], button')) {
+        const tapX = touch.clientX;
+        const tapY = touch.clientY;
+        cancelPendingSingleTapCheck();
+        singleTapHlTimer = setTimeout(() => {
+          singleTapHlTimer = undefined;
+          const sel = getSelection();
+          if (sel && !sel.isCollapsed) return;
+          const hit = findHighlightAtPoint(tapX, tapY);
+          if (hit) {
+            openHighlightPillForRecord(hit.record, hit.rect);
+          } else if (pillEl.dataset.mode === 'highlight' || pillEl.dataset.mode === 'revert') {
+            hideSelectionPill();
+          }
+        }, 325);
       }
     },
     { passive: false },
   );
 
+  // Clic simple con ratón sobre un subrayado (cancelado si llega dblclick)
+  articleEl.addEventListener('click', (e) => {
+    if (Date.now() - lastTouchInteractionAt < 650) return;
+    if (e.defaultPrevented || e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) {
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (!target || !isInsideReaderArticle(target, articleEl)) return;
+    if (target.closest(`${CONTAINER_SELECTOR}, .ext-trans-loading, a[href], button`)) {
+      if (pillEl.dataset.mode === 'highlight') hideSelectionPill();
+      return;
+    }
+    if (!findHighlightAtPoint) return;
+
+    const clickX = e.clientX;
+    const clickY = e.clientY;
+    cancelPendingSingleTapCheck();
+    singleTapHlTimer = setTimeout(() => {
+      singleTapHlTimer = undefined;
+      const sel = getSelection();
+      if (sel && !sel.isCollapsed) return;
+      const hit = findHighlightAtPoint(clickX, clickY);
+      if (hit) {
+        openHighlightPillForRecord(hit.record, hit.rect);
+      } else if (pillEl.dataset.mode === 'highlight' || pillEl.dataset.mode === 'revert') {
+        hideSelectionPill();
+      }
+    }, 220);
+  });
+
   // Doble clic con ratón real (ignorado si proviene de un toque táctil reciente)
   articleEl.addEventListener('dblclick', (e) => {
+    cancelPendingSingleTapCheck();
     if (Date.now() - lastTouchInteractionAt < 650) {
       e.preventDefault();
       return;
@@ -504,6 +622,19 @@ export function installMobileGestures(opts: {
       e.preventDefault();
       getSelection()?.removeAllRanges();
       void translateSentenceAt(e.clientX, e.clientY);
+    }
+  });
+
+  // Cerrar píldora de highlight/revert al tocar fuera del artículo y de la propia píldora
+  document.addEventListener('pointerdown', (e) => {
+    if (pillEl.classList.contains('is-hidden')) return;
+    const t = e.target as Element | null;
+    if (t?.closest('#selectionPill')) return;
+    if (
+      (pillEl.dataset.mode === 'highlight' || pillEl.dataset.mode === 'revert') &&
+      !t?.closest('#readerArticle')
+    ) {
+      hideSelectionPill();
     }
   });
 
@@ -555,17 +686,55 @@ export function installMobileGestures(opts: {
   });
 
   pillEl.addEventListener('click', (e) => {
+    const colorBtn = (e.target as Element | null)?.closest<HTMLButtonElement>('button[data-hl-color]');
+    if (colorBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const color = (colorBtn.dataset.hlColor as HighlightColor) || 'amber';
+      if (pillEl.dataset.mode === 'highlight' && activeHighlightTarget) {
+        onChangeHighlightColor?.(activeHighlightTarget.record.id, color);
+        activeHighlightTarget.record = { ...activeHighlightTarget.record, color };
+        syncPillColorDots(color);
+        return;
+      }
+      const range = resolveActiveRange();
+      hideSelectionPill();
+      getSelection()?.removeAllRanges();
+      if (range) {
+        onHighlightSelection?.(range, color);
+      }
+      return;
+    }
+
     const btn = (e.target as Element | null)?.closest<HTMLButtonElement>('button[data-pill-action]');
     if (!btn) return;
     e.preventDefault();
     e.stopPropagation();
     const action = btn.dataset.pillAction;
+
     if (action === 'translate') {
       void translateCurrentSelection();
     } else if (action === 'sentence') {
       void translateExpandedSentence();
     } else if (action === 'focus') {
       openFocusOnSelection();
+    } else if (action === 'note') {
+      const range = resolveActiveRange();
+      const pillRect = pillEl.getBoundingClientRect();
+      hideSelectionPill();
+      getSelection()?.removeAllRanges();
+      if (range) {
+        onNoteSelection?.(range, pillRect);
+      }
+    } else if (action === 'edit-note' && activeHighlightTarget) {
+      const hlId = activeHighlightTarget.record.id;
+      const rect = activeHighlightTarget.rect;
+      hideSelectionPill();
+      onEditHighlightNote?.(hlId, rect);
+    } else if (action === 'delete-hl' && activeHighlightTarget) {
+      const hlId = activeHighlightTarget.record.id;
+      hideSelectionPill();
+      onDeleteHighlight?.(hlId);
     } else if (action === 'revert' && revertTargetContainer?.isConnected) {
       revertContainer(revertTargetContainer);
       hideSelectionPill();
@@ -598,6 +767,7 @@ export function installMobileGestures(opts: {
     translateCurrentSelection,
     translateExpandedSentence,
     openFocusOnSelection,
+    openHighlightPillForRecord,
     hideSelectionPill,
   };
 }

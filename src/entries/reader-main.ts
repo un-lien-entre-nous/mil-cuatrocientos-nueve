@@ -1,7 +1,8 @@
 /**
  * reader-main.ts — Aplicación principal del Lector Web con 1409 integrado,
- * rediseñada con los principios de Emil Kowalski (mobile-native, gestures,
- * apple-design, emil-design-eng y break-ui) para iPhone 11 @ 125% zoom y PC.
+ * cuaderno de subrayados multicolor, notas personales, marcadores de posición,
+ * búsqueda interna y exportación a Markdown (.md), diseñada con 1409-design,
+ * emil-design-eng y mobile-native para iPhone 11 @ 125% zoom y escritorio.
  */
 
 import 'katex/dist/katex.min.css';
@@ -46,6 +47,37 @@ import {
   type StoredDocumentRecord,
   type StoredDocumentSummary,
 } from '../reader/library-store';
+import {
+  clearAllAnnotations,
+  createBookmarkId,
+  createHighlightId,
+  deleteAnnotationsForDocument,
+  deleteBookmark,
+  deleteHighlight,
+  listBookmarksForDocument,
+  listHighlightsForDocument,
+  readPreferredHighlightColor,
+  saveBookmark,
+  saveHighlight,
+  savePreferredHighlightColor,
+  sortBookmarksInReadingOrder,
+  sortHighlightsInReadingOrder,
+  type BookmarkRecord,
+  type HighlightColor,
+  type HighlightRecord,
+} from '../reader/annotations-store';
+import {
+  captureViewportBookmarkAnchor,
+  createHighlightAnchorsFromRange,
+} from '../reader/dom-anchors';
+import { ReaderHighlightPainter } from '../reader/highlight-painter';
+import { findRangesMatchingQuery } from '../reader/document-search';
+import {
+  buildAnnotationsMarkdown,
+  downloadMarkdownFile,
+  getHighlightColorLabel,
+  slugifyFilename,
+} from '../reader/markdown-exporter';
 import { installMobileGestures, type DoubleTapMode } from '../reader/mobile-gestures';
 import { attachBottomSheetGesture } from '../reader/sheet-gesture';
 import { DEMO_MARKDOWN } from '../reader/demo-content';
@@ -59,6 +91,9 @@ interface TypoPrefs {
   fontFamily: 'serif' | 'sans';
   width: 'normal' | 'wide';
 }
+
+type StudyTab = 'notes' | 'bookmarks' | 'toc';
+type StudyFilter = 'all' | 'with-note' | HighlightColor;
 
 const DEFAULT_TYPO: TypoPrefs = {
   theme: 'light',
@@ -86,11 +121,33 @@ let activeZipRevoke: (() => void) | null = null;
 let allFacesFlippedBack = true;
 let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
 
+// Estado en memoria del cuaderno para la lectura abierta
+let activeHighlights: HighlightRecord[] = [];
+let activeBookmarks: BookmarkRecord[] = [];
+let activeStudyTab: StudyTab = 'notes';
+let activeStudyFilter: StudyFilter = 'all';
+let highlightPainter: ReaderHighlightPainter | null = null;
+
+// Estado del modal de edición de notas
+let editingHighlightId: string | null = null;
+let editingHighlightColor: HighlightColor = 'amber';
+
+// Estado de búsqueda dentro de la lectura
+let searchMatches: Range[] = [];
+let searchActiveIndex = -1;
+
 function revokeCurrentZipUrls(): void {
   if (activeZipRevoke) {
     activeZipRevoke();
     activeZipRevoke = null;
   }
+}
+
+function getActiveEntryKey(doc: StoredDocumentRecord | null = activeDoc): string {
+  if (!doc) return '';
+  if (doc.kind === 'zip') return doc.activeZipEntryPath ?? '';
+  if (doc.kind === 'url' && activeUrlView === 'html') return '__html__';
+  return '';
 }
 
 /** Detecta si la entrada de la bandeja unificada es una URL web de una sola línea. */
@@ -129,7 +186,6 @@ function applyTypoPrefs(prefs: TypoPrefs): void {
   root.style.setProperty('--r-font-size', `${prefs.fontSize}px`);
   $('fontSizeReadout').textContent = String(prefs.fontSize);
 
-  // Sincronizar el color de la barra de estado de Safari / PWA con el papel activo
   const chromeColor = THEME_CHROME_COLORS[prefs.theme];
   for (const metaId of ['metaThemeLight', 'metaThemeDark']) {
     document.getElementById(metaId)?.setAttribute('content', chromeColor);
@@ -150,6 +206,7 @@ function applyTypoPrefs(prefs: TypoPrefs): void {
   } catch {
     // ignore
   }
+  highlightPainter?.scheduleRefresh();
 }
 
 function updateLiveBadge(cfg: {
@@ -191,12 +248,323 @@ function formatWordsLabel(count: number): string {
   return `${formatted} ${count === 1 ? 'palabra' : 'palabras'}`;
 }
 
+// ---------------------------------------------------------------------------
+// Subrayados, Notas y Marcadores de la lectura activa
+// ---------------------------------------------------------------------------
+
+function syncStudyBadgesUi(): void {
+  const total = activeHighlights.length + activeBookmarks.length;
+  const badge = $('studyCountBadge');
+  badge.textContent = String(total);
+  badge.classList.toggle('is-hidden', total === 0);
+  syncViewportBookmarkButtonState();
+}
+
+function findBookmarkNearCurrentViewport(): BookmarkRecord | null {
+  if (!activeDoc || activeBookmarks.length === 0) return null;
+  const current = captureViewportBookmarkAnchor($('readerArticle'));
+  for (const bm of activeBookmarks) {
+    if (Math.abs(bm.blockIndex - current.blockIndex) <= 1) {
+      return bm;
+    }
+    if (Math.abs(bm.scrollProgress - current.scrollProgress) <= 0.016) {
+      return bm;
+    }
+  }
+  return null;
+}
+
+function syncViewportBookmarkButtonState(): void {
+  const btn = $('toggleBookmarkBtn');
+  if (!activeDoc) {
+    btn.classList.remove('is-bookmarked');
+    return;
+  }
+  const near = findBookmarkNearCurrentViewport();
+  btn.classList.toggle('is-bookmarked', Boolean(near));
+  btn.title = near
+    ? 'Quitar marcador de esta posición'
+    : 'Guardar marcador en esta posición';
+}
+
+async function loadAnnotationsForActiveDoc(): Promise<void> {
+  if (!activeDoc) {
+    activeHighlights = [];
+    activeBookmarks = [];
+    highlightPainter?.clearAll();
+    syncStudyBadgesUi();
+    return;
+  }
+
+  const docId = activeDoc.id;
+  const entryKey = getActiveEntryKey(activeDoc);
+  const [hls, bms] = await Promise.all([
+    listHighlightsForDocument(docId, entryKey),
+    listBookmarksForDocument(docId, entryKey),
+  ]);
+
+  if (!activeDoc || activeDoc.id !== docId || getActiveEntryKey(activeDoc) !== entryKey) {
+    return;
+  }
+
+  activeHighlights = hls;
+  activeBookmarks = bms;
+  highlightPainter?.setAnnotations(activeHighlights, activeBookmarks);
+  syncStudyBadgesUi();
+}
+
+function segmentsAreIdentical(
+  a: HighlightRecord['segments'],
+  b: HighlightRecord['segments'],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i]!.blockIndex !== b[i]!.blockIndex ||
+      a[i]!.startOffset !== b[i]!.startOffset ||
+      a[i]!.endOffset !== b[i]!.endOffset
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function createOrUpdateHighlightFromRange(
+  range: Range,
+  color: HighlightColor,
+  openNoteEditorAfter = false,
+): Promise<HighlightRecord | null> {
+  if (!activeDoc) return null;
+  const anchored = createHighlightAnchorsFromRange(range, $('readerArticle'));
+  if (!anchored || !anchored.fullQuote.trim()) return null;
+
+  savePreferredHighlightColor(color);
+  const entryKey = getActiveEntryKey(activeDoc);
+  const now = Date.now();
+
+  // Si el usuario volvió a seleccionar exactamente el mismo tramo, actualiza el color sin duplicar
+  const existing = activeHighlights.find((h) => segmentsAreIdentical(h.segments, anchored.segments));
+  let record: HighlightRecord;
+
+  if (existing) {
+    record = {
+      ...existing,
+      color,
+      translatedText: anchored.translatedText ?? existing.translatedText,
+      updatedAt: now,
+    };
+    activeHighlights = sortHighlightsInReadingOrder(
+      activeHighlights.map((h) => (h.id === record.id ? record : h)),
+    );
+  } else {
+    record = {
+      id: createHighlightId(),
+      docId: activeDoc.id,
+      entryKey,
+      color,
+      quote: anchored.fullQuote,
+      translatedText: anchored.translatedText,
+      note: '',
+      sectionTitle: anchored.sectionTitle,
+      segments: anchored.segments,
+      createdAt: now,
+      updatedAt: now,
+    };
+    activeHighlights = sortHighlightsInReadingOrder([...activeHighlights, record]);
+  }
+
+  await saveHighlight(record);
+  highlightPainter?.setHighlights(activeHighlights);
+  syncStudyBadgesUi();
+
+  if (openNoteEditorAfter) {
+    openNoteEditorModal(record.id);
+  } else {
+    showPageNotice(`✓ Subrayado (${getHighlightColorLabel(color)})`);
+  }
+  return record;
+}
+
+async function handleHighlightColorChange(
+  highlightId: string,
+  color: HighlightColor,
+): Promise<void> {
+  const target = activeHighlights.find((h) => h.id === highlightId);
+  if (!target) return;
+  savePreferredHighlightColor(color);
+  const updated: HighlightRecord = {
+    ...target,
+    color,
+    updatedAt: Date.now(),
+  };
+  activeHighlights = activeHighlights.map((h) => (h.id === highlightId ? updated : h));
+  await saveHighlight(updated);
+  highlightPainter?.setHighlights(activeHighlights);
+  refreshStudySheetIfOpen();
+}
+
+async function handleHighlightDelete(highlightId: string): Promise<void> {
+  activeHighlights = activeHighlights.filter((h) => h.id !== highlightId);
+  await deleteHighlight(highlightId);
+  highlightPainter?.setHighlights(activeHighlights);
+  syncStudyBadgesUi();
+  refreshStudySheetIfOpen();
+  showPageNotice('Subrayado eliminado');
+}
+
+async function toggleBookmarkAtCurrentPosition(): Promise<void> {
+  if (!activeDoc) return;
+  const existing = findBookmarkNearCurrentViewport();
+  if (existing) {
+    activeBookmarks = activeBookmarks.filter((b) => b.id !== existing.id);
+    await deleteBookmark(existing.id);
+    highlightPainter?.setBookmarks(activeBookmarks);
+    syncStudyBadgesUi();
+    refreshStudySheetIfOpen();
+    showPageNotice('Marcador eliminado');
+    return;
+  }
+
+  await addBookmarkAtCurrentPosition();
+}
+
+async function addBookmarkAtCurrentPosition(): Promise<void> {
+  if (!activeDoc) return;
+  const snap = captureViewportBookmarkAnchor($('readerArticle'));
+  const bm: BookmarkRecord = {
+    id: createBookmarkId(),
+    docId: activeDoc.id,
+    entryKey: getActiveEntryKey(activeDoc),
+    blockIndex: snap.blockIndex,
+    scrollProgress: snap.scrollProgress,
+    excerpt: snap.excerpt,
+    sectionTitle: snap.sectionTitle,
+    createdAt: Date.now(),
+  };
+
+  activeBookmarks = sortBookmarksInReadingOrder([...activeBookmarks, bm]);
+  await saveBookmark(bm);
+  highlightPainter?.setBookmarks(activeBookmarks);
+  syncStudyBadgesUi();
+  refreshStudySheetIfOpen();
+  showPageNotice(`✓ Marcador guardado · ${Math.round(snap.scrollProgress * 100)}%`);
+}
+
+// ---------------------------------------------------------------------------
+// Búsqueda dentro de la lectura (#docSearchBar)
+// ---------------------------------------------------------------------------
+
+function updateSearchCounterUi(): void {
+  const countEl = $('docSearchCount');
+  if (searchMatches.length === 0) {
+    const hasQuery = $<HTMLInputElement>('docSearchInput').value.trim().length > 0;
+    countEl.textContent = hasQuery ? 'Sin resultados' : '0/0';
+    return;
+  }
+  countEl.textContent = `${searchActiveIndex + 1}/${searchMatches.length}`;
+}
+
+function scrollToActiveSearchMatch(): void {
+  const r = searchMatches[searchActiveIndex];
+  if (!r) return;
+  const rect = r.getClientRects()[0] ?? r.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return;
+  const topReserve = 112;
+  const bottomReserve = 96;
+  if (rect.top < topReserve || rect.bottom > window.innerHeight - bottomReserve) {
+    const targetY = Math.max(0, window.scrollY + rect.top - Math.round(window.innerHeight * 0.32));
+    window.scrollTo({ top: targetY, behavior: 'smooth' });
+  }
+}
+
+function runDocSearch(query: string, keepNearestToViewport = true): void {
+  if (!activeDoc || !query.trim()) {
+    searchMatches = [];
+    searchActiveIndex = -1;
+    highlightPainter?.setSearchMatches([], -1);
+    updateSearchCounterUi();
+    return;
+  }
+
+  searchMatches = findRangesMatchingQuery($('readerArticle'), query);
+  if (searchMatches.length === 0) {
+    searchActiveIndex = -1;
+    highlightPainter?.setSearchMatches([], -1);
+    updateSearchCounterUi();
+    return;
+  }
+
+  if (keepNearestToViewport) {
+    let chosen = 0;
+    for (let i = 0; i < searchMatches.length; i++) {
+      const rect = searchMatches[i]!.getBoundingClientRect();
+      if (rect.top >= 70) {
+        chosen = i;
+        break;
+      }
+    }
+    searchActiveIndex = chosen;
+  } else {
+    searchActiveIndex = Math.max(0, Math.min(searchActiveIndex, searchMatches.length - 1));
+  }
+
+  highlightPainter?.setSearchMatches(searchMatches, searchActiveIndex);
+  updateSearchCounterUi();
+  scrollToActiveSearchMatch();
+}
+
+function stepDocSearchMatch(delta: 1 | -1): void {
+  if (searchMatches.length === 0) return;
+  searchActiveIndex = (searchActiveIndex + delta + searchMatches.length) % searchMatches.length;
+  highlightPainter?.setSearchMatches(searchMatches, searchActiveIndex);
+  updateSearchCounterUi();
+  scrollToActiveSearchMatch();
+}
+
+function openDocSearch(): void {
+  if (!activeDoc) return;
+  closeAllOverlays();
+  const bar = $('docSearchBar');
+  const input = $<HTMLInputElement>('docSearchInput');
+  bar.classList.remove('is-hidden');
+  $('openSearchBtn').classList.add('is-active');
+  input.focus();
+  input.select();
+  if (input.value.trim()) {
+    runDocSearch(input.value, true);
+  }
+}
+
+function closeDocSearch(): void {
+  const bar = $('docSearchBar');
+  if (bar.classList.contains('is-hidden')) return;
+  bar.classList.add('is-hidden');
+  $('openSearchBtn').classList.remove('is-active');
+  searchMatches = [];
+  searchActiveIndex = -1;
+  highlightPainter?.setSearchMatches([], -1);
+}
+
+function toggleDocSearch(): void {
+  if ($('docSearchBar').classList.contains('is-hidden')) {
+    openDocSearch();
+  } else {
+    closeDocSearch();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Renderizado de documento en el escenario
+// ---------------------------------------------------------------------------
+
 function renderDocumentIntoStage(
   doc: StoredDocumentRecord,
   opts: { pushHistory?: boolean; preserveScroll?: boolean } = {},
 ): void {
   if (isAutoPageEnabled()) disableAutoPage();
   syncAutoPageButtonUi();
+  closeDocSearch();
   revertAllTranslations();
   revokeCurrentZipUrls();
 
@@ -288,6 +656,8 @@ function renderDocumentIntoStage(
   document.body.dataset.reading = '1';
   $('navHomeLabel').textContent = 'Inicio';
   $('openTypoBtn').classList.remove('is-hidden');
+  $('openSearchBtn').classList.remove('is-hidden');
+  $('toggleBookmarkBtn').classList.remove('is-hidden');
 
   document.title = `${titleToShow} · 1409`;
   $('topbarDocTitle').textContent = titleToShow;
@@ -339,11 +709,11 @@ function renderDocumentIntoStage(
     zipSelect.classList.add('is-hidden');
   }
 
-  $('openTocBtn').classList.toggle('is-hidden', activeToc.length === 0);
-
   $('homeHub').classList.add('is-hidden');
   $('readerStage').classList.remove('is-hidden');
   $('readerDock').classList.remove('is-hidden');
+
+  void loadAnnotationsForActiveDoc();
 
   if (!opts.preserveScroll) {
     requestAnimationFrame(() => {
@@ -354,10 +724,12 @@ function renderDocumentIntoStage(
             top: Math.round(maxScroll * doc.scrollProgress),
             behavior: 'instant' as ScrollBehavior,
           });
+          syncViewportBookmarkButtonState();
           return;
         }
       }
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+      syncViewportBookmarkButtonState();
     });
   }
 }
@@ -365,10 +737,15 @@ function renderDocumentIntoStage(
 function showHomeHub(pushHistory = true): void {
   if (isAutoPageEnabled()) disableAutoPage();
   syncAutoPageButtonUi();
+  closeDocSearch();
   revertAllTranslations();
   revokeCurrentZipUrls();
   activeDoc = null;
   activeToc = [];
+  activeHighlights = [];
+  activeBookmarks = [];
+  highlightPainter?.clearAll();
+  syncStudyBadgesUi();
 
   if (pushHistory) {
     setRouteQuery({ url: null, doc: null, shared_text: null, shared_title: null });
@@ -377,10 +754,11 @@ function showHomeHub(pushHistory = true): void {
   delete document.body.dataset.reading;
   $('navHomeLabel').textContent = 'Lector';
   $('openTypoBtn').classList.add('is-hidden');
+  $('openSearchBtn').classList.add('is-hidden');
+  $('toggleBookmarkBtn').classList.add('is-hidden');
 
   document.title = '1409 · Lector';
   $('topbarDocTitle').textContent = '';
-  $('openTocBtn').classList.add('is-hidden');
   $('readerStage').classList.add('is-hidden');
   $('readerDock').classList.add('is-hidden');
   $('homeHub').classList.remove('is-hidden');
@@ -441,7 +819,10 @@ function renderLibraryItemsInto(
     delBtn.textContent = '✕';
     delBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      void deleteDocumentRecord(item.id).then(async () => {
+      void Promise.all([
+        deleteDocumentRecord(item.id),
+        deleteAnnotationsForDocument(item.id),
+      ]).then(async () => {
         await refreshHomeLibraryUi();
         if ($('sheetPanel').dataset.open === 'true' && $('sheetTitle').textContent === 'Biblioteca') {
           await openLibrarySheet();
@@ -474,7 +855,7 @@ async function refreshHomeLibraryUi(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Gestión de Overlays interrumpibles (data-open + Bottom Sheet 1:1 en móvil)
+// Gestión de Overlays interrumpibles, Modal de Nota y Cuaderno 1409
 // ---------------------------------------------------------------------------
 
 let popupPreloaded = false;
@@ -497,6 +878,7 @@ function syncBackdropState(): void {
   const anyOpen =
     $('sheetPanel').dataset.open === 'true' ||
     $('popupPopover').dataset.open === 'true' ||
+    $('noteEditorModal').dataset.open === 'true' ||
     (isMobile && $('typoPopover').dataset.open === 'true');
   setOverlayState($('overlayBackdrop'), anyOpen);
 }
@@ -505,7 +887,59 @@ function closeAllOverlays(): void {
   setOverlayState($('popupPopover'), false);
   setOverlayState($('sheetPanel'), false);
   setOverlayState($('typoPopover'), false);
+  setOverlayState($('noteEditorModal'), false);
   setOverlayState($('overlayBackdrop'), false);
+  editingHighlightId = null;
+}
+
+function syncNoteModalSwatches(color: HighlightColor): void {
+  for (const dot of document.querySelectorAll<HTMLButtonElement>('button[data-modal-color]')) {
+    dot.classList.toggle('is-selected', dot.dataset.modalColor === color);
+  }
+}
+
+function openNoteEditorModal(highlightId: string): void {
+  const record = activeHighlights.find((h) => h.id === highlightId);
+  if (!record) return;
+
+  closeAllOverlays();
+  editingHighlightId = record.id;
+  editingHighlightColor = record.color;
+
+  $('noteModalQuote').textContent = `«${record.quote}»`;
+  syncNoteModalSwatches(record.color);
+
+  const textarea = $<HTMLTextAreaElement>('noteModalTextarea');
+  textarea.value = record.note;
+
+  setOverlayState($('noteEditorModal'), true);
+  syncBackdropState();
+  setTimeout(() => textarea.focus(), 60);
+}
+
+async function saveNoteFromModal(): Promise<void> {
+  if (!editingHighlightId) return;
+  const record = activeHighlights.find((h) => h.id === editingHighlightId);
+  if (!record) {
+    closeAllOverlays();
+    return;
+  }
+
+  const noteText = $<HTMLTextAreaElement>('noteModalTextarea').value.trim();
+  const updated: HighlightRecord = {
+    ...record,
+    color: editingHighlightColor,
+    note: noteText,
+    updatedAt: Date.now(),
+  };
+
+  savePreferredHighlightColor(editingHighlightColor);
+  activeHighlights = activeHighlights.map((h) => (h.id === updated.id ? updated : h));
+  await saveHighlight(updated);
+  highlightPainter?.setHighlights(activeHighlights);
+  syncStudyBadgesUi();
+  closeAllOverlays();
+  showPageNotice(noteText ? '✓ Nota guardada' : '✓ Subrayado actualizado');
 }
 
 function togglePopupPopover(): void {
@@ -536,6 +970,7 @@ function openExtensionSheet(panel: 'vocabulary' | 'options'): void {
   const body = $('sheetScrollBody');
 
   sheet.classList.remove('is-narrow');
+  sheet.dataset.sheetKind = panel;
   body.classList.add('is-hidden');
   iframe.classList.remove('is-hidden');
 
@@ -553,6 +988,7 @@ async function openLibrarySheet(): Promise<void> {
   const body = $('sheetScrollBody');
 
   sheet.classList.add('is-narrow');
+  sheet.dataset.sheetKind = 'library';
   iframe.classList.add('is-hidden');
   body.classList.remove('is-hidden');
   $('sheetTitle').textContent = 'Biblioteca';
@@ -564,33 +1000,414 @@ async function openLibrarySheet(): Promise<void> {
   syncBackdropState();
 }
 
-function openTocSheet(): void {
-  if (activeToc.length === 0) return;
+function collectMarkdownForCurrentDoc(): string {
+  if (!activeDoc) return '';
+  const resolvedMap = new Map(
+    (highlightPainter?.getResolvedHighlights() ?? []).map((r) => [r.record.id, r.liveTranslation]),
+  );
+
+  return buildAnnotationsMarkdown({
+    doc: {
+      title: $('readerLeadTitle').textContent || activeDoc.title,
+      subtitle: activeDoc.subtitle,
+      sourceUrl: activeDoc.sourceUrl,
+      byline: activeDoc.byline,
+      entryKey: activeDoc.kind === 'zip' ? activeDoc.activeZipEntryPath : undefined,
+    },
+    highlights: activeHighlights.map((record) => ({
+      record,
+      liveTranslation: resolvedMap.get(record.id) ?? record.translatedText,
+    })),
+    bookmarks: activeBookmarks,
+  });
+}
+
+function renderStudyNotebookInto(body: HTMLElement): void {
+  body.replaceChildren();
+  const root = document.createElement('div');
+  root.className = 'study-notebook';
+
+  // Si no hay TOC y estaba seleccionada esa pestaña, volver a 'notes'
+  if (activeStudyTab === 'toc' && activeToc.length === 0) {
+    activeStudyTab = 'notes';
+  }
+
+  // 1. Cápsula segmentada de navegación (Subrayados · Marcadores · Índice)
+  const tabsBar = document.createElement('div');
+  tabsBar.className = 'study-tabs';
+  tabsBar.setAttribute('role', 'tablist');
+
+  const tabDefs: Array<{ id: StudyTab; label: string }> = [
+    { id: 'notes', label: `Notas (${activeHighlights.length})` },
+    { id: 'bookmarks', label: `Marcadores (${activeBookmarks.length})` },
+  ];
+  if (activeToc.length > 0) {
+    tabDefs.push({ id: 'toc', label: 'Índice' });
+  }
+
+  for (const t of tabDefs) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `study-tab-btn${activeStudyTab === t.id ? ' is-active' : ''}`;
+    btn.textContent = t.label;
+    btn.addEventListener('click', () => {
+      activeStudyTab = t.id;
+      renderStudyNotebookInto(body);
+    });
+    tabsBar.append(btn);
+  }
+  root.append(tabsBar);
+
+  // 2A. Vista de SUBRAYADOS Y NOTAS + EXPORTACIÓN MARKDOWN
+  if (activeStudyTab === 'notes') {
+    if (activeHighlights.length > 0 || activeBookmarks.length > 0) {
+      const toolbar = document.createElement('div');
+      toolbar.className = 'study-toolbar';
+
+      const exportRow = document.createElement('div');
+      exportRow.className = 'study-export-split';
+
+      const copyMdBtn = document.createElement('button');
+      copyMdBtn.type = 'button';
+      copyMdBtn.className = 'study-export-btn';
+      copyMdBtn.textContent = 'Copiar .md';
+      copyMdBtn.addEventListener('click', async () => {
+        const md = collectMarkdownForCurrentDoc();
+        try {
+          await navigator.clipboard.writeText(md);
+          showPageNotice('✓ Subrayados y notas copiados en Markdown');
+        } catch {
+          downloadMarkdownFile(`${slugifyFilename(activeDoc?.title || 'notas')}-1409.md`, md);
+        }
+      });
+
+      const downloadMdBtn = document.createElement('button');
+      downloadMdBtn.type = 'button';
+      downloadMdBtn.className = 'study-export-btn';
+      downloadMdBtn.textContent = 'Descargar .md';
+      downloadMdBtn.addEventListener('click', () => {
+        const md = collectMarkdownForCurrentDoc();
+        const fname = `${slugifyFilename(activeDoc?.title || 'lectura')}-notas-1409.md`;
+        downloadMarkdownFile(fname, md);
+        showPageNotice(`✓ Descargado ${fname}`);
+      });
+
+      exportRow.append(copyMdBtn, downloadMdBtn);
+      toolbar.append(exportRow);
+
+      if (activeHighlights.length > 0) {
+        const filterRow = document.createElement('div');
+        filterRow.className = 'study-filter-row';
+
+        const chips = document.createElement('div');
+        chips.className = 'study-filter-chips';
+
+        const filterDefs: Array<{ id: StudyFilter; label: string }> = [
+          { id: 'all', label: 'Todos' },
+          { id: 'with-note', label: 'Con nota' },
+        ];
+        const usedColors = new Set(activeHighlights.map((h) => h.color));
+        for (const c of ['amber', 'green', 'blue', 'pink'] as HighlightColor[]) {
+          if (usedColors.has(c)) {
+            filterDefs.push({ id: c, label: getHighlightColorLabel(c).split(' ')[0]! });
+          }
+        }
+
+        for (const fd of filterDefs) {
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = `study-chip${activeStudyFilter === fd.id ? ' is-active' : ''}`;
+          chip.textContent = fd.label;
+          chip.addEventListener('click', () => {
+            activeStudyFilter = fd.id;
+            renderStudyNotebookInto(body);
+          });
+          chips.append(chip);
+        }
+
+        filterRow.append(chips);
+        toolbar.append(filterRow);
+      }
+
+      root.append(toolbar);
+    }
+
+    const filtered = activeHighlights.filter((h) => {
+      if (activeStudyFilter === 'all') return true;
+      if (activeStudyFilter === 'with-note') return h.note.trim().length > 0;
+      return h.color === activeStudyFilter;
+    });
+
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'study-empty-box';
+      empty.textContent =
+        activeHighlights.length === 0
+          ? 'Selecciona cualquier palabra, frase o párrafo en la lectura para subrayarlo con colores o añadir una nota personal.'
+          : 'No hay subrayados con este filtro.';
+      root.append(empty);
+    } else {
+      const resolvedMap = new Map(
+        (highlightPainter?.getResolvedHighlights() ?? []).map((r) => [
+          r.record.id,
+          r.liveTranslation,
+        ]),
+      );
+
+      const summary = document.createElement('div');
+      summary.className = 'study-summary-line';
+      summary.innerHTML = `<span class="study-summary-dot" aria-hidden="true"></span><span>${filtered.length} ${filtered.length === 1 ? 'anotación' : 'anotaciones'} · toca cualquiera para saltar al texto</span>`;
+      root.append(summary);
+
+      const list = document.createElement('div');
+      list.className = 'study-list';
+
+      for (const item of filtered) {
+        const card = document.createElement('article');
+        card.className = 'study-card';
+
+        const head = document.createElement('div');
+        head.className = 'study-card-head';
+
+        const meta = document.createElement('div');
+        meta.className = 'study-card-meta';
+
+        const colorPill = document.createElement('span');
+        colorPill.className = `study-color-pill is-${item.color}`;
+        colorPill.textContent = getHighlightColorLabel(item.color).split(' ')[0]!;
+        meta.append(colorPill);
+
+        if (item.sectionTitle) {
+          const sec = document.createElement('span');
+          sec.className = 'study-section-tag';
+          sec.textContent = item.sectionTitle;
+          sec.title = item.sectionTitle;
+          meta.append(sec);
+        }
+
+        const actions = document.createElement('div');
+        actions.className = 'study-card-actions';
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'study-card-icon-btn';
+        editBtn.textContent = item.note.trim() ? '✎ Editar' : '+ Nota';
+        editBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openNoteEditorModal(item.id);
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'study-card-icon-btn is-danger';
+        delBtn.setAttribute('aria-label', 'Eliminar subrayado');
+        delBtn.textContent = '✕';
+        delBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void handleHighlightDelete(item.id);
+        });
+
+        actions.append(editBtn, delBtn);
+        head.append(meta, actions);
+        card.append(head);
+
+        const quoteP = document.createElement('p');
+        quoteP.className = 'study-quote-text';
+        quoteP.textContent = `«${item.quote}»`;
+        card.append(quoteP);
+
+        const tr = (resolvedMap.get(item.id) ?? item.translatedText ?? '').trim();
+        if (tr && tr.toLowerCase() !== item.quote.trim().toLowerCase()) {
+          const trP = document.createElement('p');
+          trP.className = 'study-trans-text';
+          trP.textContent = `→ ${tr}`;
+          card.append(trP);
+        }
+
+        if (item.note.trim()) {
+          const noteDiv = document.createElement('div');
+          noteDiv.className = 'study-note-box';
+          const lbl = document.createElement('span');
+          lbl.className = 'study-note-label';
+          lbl.textContent = 'Nota';
+          noteDiv.append(lbl, document.createTextNode(item.note.trim()));
+          card.append(noteDiv);
+        }
+
+        card.addEventListener('click', () => {
+          closeAllOverlays();
+          highlightPainter?.scrollToHighlight(item.id);
+        });
+
+        list.append(card);
+      }
+
+      root.append(list);
+    }
+  }
+
+  // 2B. Vista de MARCADORES DE POSICIÓN
+  if (activeStudyTab === 'bookmarks') {
+    const snap = captureViewportBookmarkAnchor($('readerArticle'));
+    const curPct = Math.round(snap.scrollProgress * 100);
+
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'study-bookmark-add-btn';
+    addBtn.textContent = `+ Marcar posición actual (${curPct}%)`;
+    addBtn.addEventListener('click', () => {
+      void addBookmarkAtCurrentPosition();
+    });
+    root.append(addBtn);
+
+    if (activeBookmarks.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'study-empty-box';
+      empty.textContent =
+        'Guarda marcadores en cualquier punto de la lectura con el icono de cinta superior o el botón de arriba para volver al instante.';
+      root.append(empty);
+    } else {
+      const list = document.createElement('div');
+      list.className = 'study-list';
+
+      for (const bm of activeBookmarks) {
+        const card = document.createElement('article');
+        card.className = 'study-card';
+
+        const head = document.createElement('div');
+        head.className = 'study-card-head';
+
+        const meta = document.createElement('div');
+        meta.className = 'study-card-meta';
+
+        const pctBadge = document.createElement('span');
+        pctBadge.className = 'study-color-pill is-pink';
+        pctBadge.textContent = `${Math.round(bm.scrollProgress * 100)}%`;
+        meta.append(pctBadge);
+
+        if (bm.sectionTitle) {
+          const sec = document.createElement('span');
+          sec.className = 'study-section-tag';
+          sec.textContent = bm.sectionTitle;
+          meta.append(sec);
+        }
+
+        const actions = document.createElement('div');
+        actions.className = 'study-card-actions';
+
+        const labelBtn = document.createElement('button');
+        labelBtn.type = 'button';
+        labelBtn.className = 'study-card-icon-btn';
+        labelBtn.textContent = bm.label ? '✎ Etiqueta' : '+ Etiqueta';
+        labelBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const next = prompt('Etiqueta opcional para este marcador:', bm.label ?? '');
+          if (next === null) return;
+          const updated: BookmarkRecord = { ...bm, label: next.trim() || undefined };
+          activeBookmarks = activeBookmarks.map((x) => (x.id === bm.id ? updated : x));
+          void saveBookmark(updated).then(() => {
+            highlightPainter?.setBookmarks(activeBookmarks);
+            renderStudyNotebookInto(body);
+          });
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'study-card-icon-btn is-danger';
+        delBtn.setAttribute('aria-label', 'Eliminar marcador');
+        delBtn.textContent = '✕';
+        delBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          activeBookmarks = activeBookmarks.filter((x) => x.id !== bm.id);
+          void deleteBookmark(bm.id).then(() => {
+            highlightPainter?.setBookmarks(activeBookmarks);
+            syncStudyBadgesUi();
+            renderStudyNotebookInto(body);
+          });
+        });
+
+        actions.append(labelBtn, delBtn);
+        head.append(meta, actions);
+        card.append(head);
+
+        if (bm.label) {
+          const lblEl = document.createElement('div');
+          lblEl.className = 'study-note-box';
+          lblEl.style.borderTop = 'none';
+          lblEl.style.paddingTop = '0';
+          lblEl.style.fontWeight = '600';
+          lblEl.style.color = '#499bff';
+          lblEl.textContent = bm.label;
+          card.append(lblEl);
+        }
+
+        const ex = document.createElement('p');
+        ex.className = 'study-quote-text';
+        ex.textContent = `«${bm.excerpt}»`;
+        card.append(ex);
+
+        card.addEventListener('click', () => {
+          closeAllOverlays();
+          highlightPainter?.scrollToBookmark(bm);
+        });
+
+        list.append(card);
+      }
+
+      root.append(list);
+    }
+  }
+
+  // 2C. Vista de ÍNDICE DE CAPÍTULOS / ENCABEZADOS
+  if (activeStudyTab === 'toc') {
+    const tocList = document.createElement('div');
+    for (const item of activeToc) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `toc-item-btn toc-level-${item.level}`;
+      btn.textContent = item.text;
+      btn.addEventListener('click', () => {
+        closeAllOverlays();
+        document.getElementById(item.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+      tocList.append(btn);
+    }
+    root.append(tocList);
+  }
+
+  const signoff = document.createElement('div');
+  signoff.className = 'study-signoff';
+  signoff.textContent = '1409 · Cuaderno de lectura · LOCAL';
+  root.append(signoff);
+
+  body.append(root);
+}
+
+function openStudySheet(initialTab?: StudyTab): void {
+  if (!activeDoc) return;
+  if (initialTab) activeStudyTab = initialTab;
   closeAllOverlays();
+
   const sheet = $('sheetPanel');
   const iframe = $<HTMLIFrameElement>('sheetIframe');
   const body = $('sheetScrollBody');
 
   sheet.classList.add('is-narrow');
+  sheet.dataset.sheetKind = 'study';
   iframe.classList.add('is-hidden');
   body.classList.remove('is-hidden');
-  $('sheetTitle').textContent = 'Índice';
+  $('sheetTitle').textContent = 'Cuaderno de lectura';
 
-  body.replaceChildren();
-  for (const item of activeToc) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `toc-item-btn toc-level-${item.level}`;
-    btn.textContent = item.text;
-    btn.addEventListener('click', () => {
-      closeAllOverlays();
-      document.getElementById(item.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    });
-    body.append(btn);
-  }
-
+  renderStudyNotebookInto(body);
   setOverlayState(sheet, true);
   syncBackdropState();
+}
+
+function refreshStudySheetIfOpen(): void {
+  const sheet = $('sheetPanel');
+  if (sheet.dataset.open === 'true' && sheet.dataset.sheetKind === 'study') {
+    renderStudyNotebookInto($('sheetScrollBody'));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -654,7 +1471,7 @@ async function handleUploadedFile(file: File): Promise<void> {
   if (lowerName.endsWith('.pdf') || file.type === 'application/pdf') {
     statusEl.classList.add('is-error');
     statusEl.textContent =
-      'El OCR directo de PDF se activará cuando conectes tu API. Por ahora sube el paquete .zip o archivo .md.';
+      'Por ahora sube el paquete .zip de OCR o archivo .md / .txt / .html.';
     return;
   }
 
@@ -828,6 +1645,18 @@ async function boot(): Promise<void> {
   let typoPrefs = readTypoPrefs();
   applyTypoPrefs(typoPrefs);
 
+  highlightPainter = new ReaderHighlightPainter({
+    stageEl: $('readerStage'),
+    articleEl: $('readerArticle'),
+    overlayerEl: $('readerOverlayer'),
+    onNoteBadgeClick: (hl) => {
+      openNoteEditorModal(hl.id);
+    },
+    onBookmarkBadgeClick: () => {
+      openStudySheet('bookmarks');
+    },
+  });
+
   const contentSession = new ContentSession();
   await contentSession.start();
 
@@ -853,6 +1682,22 @@ async function boot(): Promise<void> {
     pillEl: $('selectionPill'),
     getConfig: contentSession.getConfig,
     onDoubleTapModeChange: updateDblTapUi,
+    onHighlightSelection: (range, color) => {
+      void createOrUpdateHighlightFromRange(range, color, false);
+    },
+    onNoteSelection: (range) => {
+      void createOrUpdateHighlightFromRange(range, readPreferredHighlightColor(), true);
+    },
+    findHighlightAtPoint: (x, y) => highlightPainter?.findHighlightAtPoint(x, y) ?? null,
+    onChangeHighlightColor: (id, color) => {
+      void handleHighlightColorChange(id, color);
+    },
+    onEditHighlightNote: (id) => {
+      openNoteEditorModal(id);
+    },
+    onDeleteHighlight: (id) => {
+      void handleHighlightDelete(id);
+    },
   });
   updateDblTapUi(mobileGestures.getDoubleTapMode());
 
@@ -889,27 +1734,92 @@ async function boot(): Promise<void> {
     isEnabled: isMobileViewport,
   });
 
-  // Barra superior y overlays
+  // Barra superior, búsqueda, marcadores y overlays
   $('navHomeBtn').addEventListener('click', () => {
     closeAllOverlays();
     syncComposerIntent();
     showHomeHub(true);
   });
   $('openLibraryBtn').addEventListener('click', () => void openLibrarySheet());
-  $('openTocBtn').addEventListener('click', openTocSheet);
+  $('openStudyBtn').addEventListener('click', () => openStudySheet());
+  $('openSearchBtn').addEventListener('click', toggleDocSearch);
+  $('toggleBookmarkBtn').addEventListener('click', () => void toggleBookmarkAtCurrentPosition());
   $('openVocabBtn').addEventListener('click', () => openExtensionSheet('vocabulary'));
   $('openPopupBtn').addEventListener('click', togglePopupPopover);
   $('openTypoBtn').addEventListener('click', toggleTypoPopover);
   $('closeSheetBtn').addEventListener('click', closeAllOverlays);
   backdropEl.addEventListener('click', closeAllOverlays);
 
+  // Controles del modal de Nota Personal
+  $('noteModalColors').addEventListener('click', (e) => {
+    const dot = (e.target as Element | null)?.closest<HTMLButtonElement>('button[data-modal-color]');
+    if (!dot) return;
+    editingHighlightColor = (dot.dataset.modalColor as HighlightColor) || 'amber';
+    syncNoteModalSwatches(editingHighlightColor);
+  });
+  $('noteModalCancelBtn').addEventListener('click', closeAllOverlays);
+  $('noteModalSaveBtn').addEventListener('click', () => void saveNoteFromModal());
+  $('noteModalDeleteBtn').addEventListener('click', () => {
+    if (!editingHighlightId) return;
+    const id = editingHighlightId;
+    closeAllOverlays();
+    void handleHighlightDelete(id);
+  });
+  $<HTMLTextAreaElement>('noteModalTextarea').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      void saveNoteFromModal();
+    }
+  });
+
+  // Controles de búsqueda interna
+  const searchInput = $<HTMLInputElement>('docSearchInput');
+  searchInput.addEventListener('input', () => {
+    runDocSearch(searchInput.value, true);
+  });
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      stepDocSearchMatch(e.shiftKey ? -1 : 1);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeDocSearch();
+    }
+  });
+  $('docSearchNextBtn').addEventListener('click', () => stepDocSearchMatch(1));
+  $('docSearchPrevBtn').addEventListener('click', () => stepDocSearchMatch(-1));
+  $('docSearchCloseBtn').addEventListener('click', closeDocSearch);
+
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       const anyOpen =
         $('popupPopover').dataset.open === 'true' ||
         $('sheetPanel').dataset.open === 'true' ||
-        $('typoPopover').dataset.open === 'true';
-      if (anyOpen) closeAllOverlays();
+        $('typoPopover').dataset.open === 'true' ||
+        $('noteEditorModal').dataset.open === 'true';
+      if (anyOpen) {
+        closeAllOverlays();
+        return;
+      }
+      if (!$('docSearchBar').classList.contains('is-hidden')) {
+        closeDocSearch();
+      }
+      return;
+    }
+
+    // Atajo '/' para buscar dentro de la lectura cuando no se está escribiendo en un campo
+    if (
+      e.key === '/' &&
+      activeDoc &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !(e.target instanceof HTMLInputElement) &&
+      !(e.target instanceof HTMLTextAreaElement) &&
+      !(e.target as HTMLElement | null)?.isContentEditable
+    ) {
+      e.preventDefault();
+      openDocSearch();
     }
   });
 
@@ -977,6 +1887,7 @@ async function boot(): Promise<void> {
   $('flipAllBtn').addEventListener('click', () => {
     allFacesFlippedBack = !allFacesFlippedBack;
     setAllContainersFace(allFacesFlippedBack ? 'back' : 'front');
+    highlightPainter?.scheduleRefresh();
     showPageNotice(allFacesFlippedBack ? 'Traducciones visibles' : 'Originales visibles');
   });
 
@@ -1116,7 +2027,7 @@ async function boot(): Promise<void> {
 
   $('clearLibraryHomeBtn').addEventListener('click', () => {
     if (confirm('¿Vaciar las lecturas recientes de este navegador?')) {
-      void clearAllDocuments().then(refreshHomeLibraryUi);
+      void Promise.all([clearAllDocuments(), clearAllAnnotations()]).then(refreshHomeLibraryUi);
     }
   });
 
@@ -1136,7 +2047,7 @@ async function boot(): Promise<void> {
     }
   });
 
-  // Progreso de scroll
+  // Progreso de scroll y estado del botón de marcador
   window.addEventListener(
     'scroll',
     () => {
@@ -1144,6 +2055,7 @@ async function boot(): Promise<void> {
       const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
       const progress = maxScroll > 40 ? Math.max(0, Math.min(1, window.scrollY / maxScroll)) : 0;
       $('readingProgressBar').style.width = `${Math.round(progress * 100)}%`;
+      syncViewportBookmarkButtonState();
 
       if (scrollSaveTimer !== undefined) clearTimeout(scrollSaveTimer);
       const docId = activeDoc.id;
