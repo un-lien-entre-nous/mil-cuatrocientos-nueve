@@ -5,6 +5,10 @@
  *  - Auto-medición de altura para el contenedor flotante del lector.
  */
 
+import { installPanelThemeSync } from '../reader/panel-theme';
+
+installPanelThemeSync();
+
 function rewriteRootIcons(root: ParentNode): void {
   for (const img of root.querySelectorAll<HTMLImageElement>('img[src^="/icons/"]')) {
     const attr = img.getAttribute('src');

@@ -313,19 +313,20 @@ export function installMobileGestures(opts: {
     pillEl.classList.remove('is-hidden');
 
     const pillRect = pillEl.getBoundingClientRect();
-    const pw = Math.min(pillRect.width || 248, vw - 16);
-    const ph = pillRect.height || 68;
+    const pw = Math.min(pillRect.width || 272, vw - 12);
+    const ph = pillRect.height || 38;
 
     // En iOS Safari el menú nativo (Copiar/Buscar) sale ARRIBA de la selección;
     // colocar nuestra píldora DEBAJO evita colisiones, incluso a 125% de zoom (331px).
-    const safeBottomReserve = 78;
-    const preferBelow = rect.bottom + ph + 14 < vh - safeBottomReserve;
+    const safeBottomReserve = 72;
+    const preferBelow = rect.bottom + ph + 12 < vh - safeBottomReserve;
     const top = preferBelow
-      ? Math.min(vh - ph - safeBottomReserve, rect.bottom + 10)
-      : Math.max(58, rect.top - ph - 10);
+      ? Math.min(vh - ph - safeBottomReserve, rect.bottom + 8)
+      : Math.max(54, rect.top - ph - 8);
     const centerX = rect.left + rect.width / 2;
-    const left = Math.max(8, Math.min(vw - pw - 8, centerX - pw / 2));
+    const left = Math.max(6, Math.min(vw - pw - 6, centerX - pw / 2));
 
+    pillEl.style.setProperty('--pill-origin', preferBelow ? 'center top' : 'center bottom');
     pillEl.style.top = `${Math.round(top)}px`;
     pillEl.style.left = `${Math.round(left)}px`;
   };
@@ -338,7 +339,7 @@ export function installMobileGestures(opts: {
 
     const editNoteBtn = pillEl.querySelector<HTMLButtonElement>('[data-pill-action="edit-note"]');
     if (editNoteBtn) {
-      editNoteBtn.textContent = record.note.trim() ? '✎ Editar nota' : '✎ Nota';
+      editNoteBtn.textContent = record.note.trim() ? 'Editar nota' : 'Nota';
     }
     positionPillNearRect(rect);
   };

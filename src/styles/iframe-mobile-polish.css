@@ -1,31 +1,715 @@
-/* iframe-mobile-polish.css — Adaptación mobile-native e iPhone 11 @ 125% zoom (331px)
-   para las superficies internas de 1409 (popup, vocabulary, options). */
+/* iframe-mobile-polish.css — Sistema visual unificado, neutro y minimalista
+   para popup.html, vocabulary.html y options.html (sincronizado en vivo con
+   Claro · Sepia · Noche del lector principal). */
 
-:root {
+html[lang],
+html[data-reader-theme] {
   --ease-out-emil: cubic-bezier(0.23, 1, 0.32, 1);
+
+  --p-bg: #fafafa;
+  --p-surface: #ffffff;
+  --p-surface-2: #f3f4f6;
+  --p-hover: rgba(0, 0, 0, 0.045);
+
+  --p-border: rgba(0, 0, 0, 0.08);
+  --p-border-strong: rgba(0, 0, 0, 0.15);
+
+  --p-text: #18181b;
+  --p-text-2: #3f3f46;
+  --p-muted: #71717a;
+  --p-subtle: #a1a1aa;
+
+  --p-primary: #18181b;
+  --p-primary-hover: #27272a;
+  --p-primary-fg: #ffffff;
+
+  --p-accent: #2563eb;
+  --p-accent-soft: rgba(37, 99, 235, 0.10);
+  --p-trans-ink: #1d4ed8;
+
+  --p-danger: #dc2626;
+  --p-danger-soft: rgba(220, 38, 38, 0.08);
+  --p-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --p-shadow-pop: 0 10px 28px -4px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.06);
+
+  /* Remapeo completo de tokens heredados del vendor 1409 */
+  --main-color: var(--p-text);
+  --main-hover: var(--p-text-2);
+  --bg-white: var(--p-surface);
+  --pink-color: var(--p-danger);
+  --pink-soft: var(--p-danger-soft);
+  --tint-soft: var(--p-surface-2);
+  --tint-input: var(--p-bg);
+  --tint-hover: var(--p-hover);
+  --tint-active: var(--p-border);
+  --ink: var(--p-text);
+  --muted: var(--p-muted);
+  --subtle: var(--p-subtle);
+  --placeholder: var(--p-subtle);
+
+  color-scheme: light;
+}
+
+html[data-reader-theme='sepia'] {
+  --p-bg: #f4eee3;
+  --p-surface: #fcf8f1;
+  --p-surface-2: #eae2d3;
+  --p-hover: rgba(58, 43, 24, 0.055);
+  --p-border: rgba(58, 43, 24, 0.10);
+  --p-border-strong: rgba(58, 43, 24, 0.18);
+  --p-text: #251e16;
+  --p-text-2: #463a2c;
+  --p-muted: #70604d;
+  --p-subtle: #998873;
+  --p-primary: #251e16;
+  --p-primary-hover: #382e22;
+  --p-primary-fg: #fcf8f1;
+  --p-accent: #1d4ed8;
+  --p-accent-soft: rgba(29, 78, 216, 0.10);
+  --p-trans-ink: #1e40af;
+}
+
+html[data-reader-theme='dark'] {
+  --p-bg: #111113;
+  --p-surface: #18181b;
+  --p-surface-2: #232328;
+  --p-hover: rgba(255, 255, 255, 0.055);
+  --p-border: rgba(255, 255, 255, 0.085);
+  --p-border-strong: rgba(255, 255, 255, 0.16);
+  --p-text: #e4e4e7;
+  --p-text-2: #d4d4d8;
+  --p-muted: #a1a1aa;
+  --p-subtle: #71717a;
+  --p-primary: #f4f4f5;
+  --p-primary-hover: #e4e4e7;
+  --p-primary-fg: #111113;
+  --p-accent: #60a5fa;
+  --p-accent-soft: rgba(96, 165, 250, 0.16);
+  --p-trans-ink: #7ab8ff;
+  --p-danger: #f87171;
+  --p-danger-soft: rgba(248, 113, 113, 0.14);
+  --p-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --p-shadow-pop: 0 14px 34px -4px rgba(0, 0, 0, 0.58), 0 2px 8px rgba(0, 0, 0, 0.35);
+  color-scheme: dark;
 }
 
 html {
   -webkit-tap-highlight-color: transparent;
   -webkit-text-size-adjust: 100%;
   overscroll-behavior: contain;
+  background: var(--p-bg);
+}
+
+*,
+*::before,
+*::after {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif !important;
+}
+
+code,
+kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
 }
 
 body {
   width: 100% !important;
   max-width: 100% !important;
   min-width: 0 !important;
+  background: var(--p-bg) !important;
+  color: var(--p-text) !important;
   overflow-x: hidden;
   overscroll-behavior: contain;
   padding-bottom: env(safe-area-inset-bottom, 0px);
+  -webkit-font-smoothing: antialiased;
 }
 
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent !important;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--p-border-strong) !important;
+  border-radius: 999px;
+}
+
+html body main {
+  max-width: 860px !important;
+  padding: 24px 18px 40px !important;
+  gap: 18px !important;
+}
+
+/* Cuando vocabulary.html u options.html viven dentro de #sheetPanel,
+   ocultamos la cabecera gigante duplicada (el sheet ya muestra el título arriba) */
+html[data-embedded='1'] .vocab-header,
+html[data-embedded='1'] .options-header h1,
+html[data-embedded='1'] .options-header .subtitle {
+  display: none !important;
+}
+
+html[data-embedded='1'] .options-header {
+  justify-content: flex-end !important;
+  padding-bottom: 0 !important;
+  border-bottom: none !important;
+}
+
+html[data-embedded='1'] main {
+  padding-top: 14px !important;
+}
+
+.embedded-exports {
+  display: none !important;
+}
+
+html[data-embedded='1'] .embedded-exports {
+  display: inline-flex !important;
+}
+
+/* En popup flotante el fondo coincide con la tarjeta contenedora */
 .popup-shell {
   width: 100% !important;
   max-width: 100% !important;
   min-width: 0 !important;
+  background: var(--p-surface) !important;
+  padding: 13px 13px 12px !important;
 }
 
+body:has(#popupShell) {
+  background: var(--p-surface) !important;
+}
+
+/* ── Cabeceras Limpias (Adiós Eyebrows y Badges Rosas) ── */
+.vocab-header,
+.options-header {
+  align-items: center !important;
+  padding-bottom: 14px !important;
+  border-bottom: 1px solid var(--p-border) !important;
+}
+
+.vocab-header h1,
+.options-header h1 {
+  color: var(--p-text) !important;
+  font-size: 20px !important;
+  font-weight: 620 !important;
+  letter-spacing: -0.02em !important;
+  margin: 0 0 2px !important;
+}
+
+.subtitle {
+  color: var(--p-muted) !important;
+  font-size: 13px !important;
+  font-weight: 430 !important;
+}
+
+/* ── Tarjetas y Secciones (Adiós Orejas Azules .tab-header y Bordes 1.5px #499bff) ── */
+html body .folder-section,
+html body .providers-container {
+  gap: 5px;
+}
+
+.tab-header {
+  display: block !important;
+  background: transparent !important;
+  color: var(--p-muted) !important;
+  font-size: 11.5px !important;
+  font-weight: 560 !important;
+  letter-spacing: 0.01em !important;
+  padding: 0 2px !important;
+  border-radius: 0 !important;
+}
+
+.card,
+.providers-card,
+.folder-card,
+.entry,
+.page-card {
+  border: 1px solid var(--p-border) !important;
+  border-radius: 11px !important;
+  background: var(--p-surface) !important;
+  box-shadow: none !important;
+}
+
+.popup-shell .card,
+.popup-shell .providers-card,
+.popup-shell .appearance-body {
+  background: var(--p-bg) !important;
+  padding: 11px !important;
+}
+
+/* Pestaña colapsable de Apariencia convertida en fila limpia */
+.appearance-tab {
+  width: 100% !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  background: var(--p-bg) !important;
+  color: var(--p-text-2) !important;
+  border: 1px solid var(--p-border) !important;
+  border-radius: 10px !important;
+  padding: 8px 11px !important;
+  font-size: 12.5px !important;
+  font-weight: 550 !important;
+  letter-spacing: 0 !important;
+}
+
+html body .appearance-body {
+  margin-top: 6px;
+  border: 1px solid var(--p-border) !important;
+  border-radius: 10px !important;
+}
+
+/* ── Barra Superior del Popup y Toggles Neutros ── */
+html body .history-link,
+html body .settings-btn {
+  width: 30px;
+  height: 30px;
+  color: var(--p-muted) !important;
+  border-radius: 7px !important;
+}
+
+.history-icon,
+.settings-icon {
+  width: 18px !important;
+  height: 18px !important;
+}
+
+.main-toggle {
+  border: 1px solid var(--p-border) !important;
+  background: var(--p-surface-2) !important;
+  border-radius: 999px !important;
+  padding: 2px !important;
+  width: 96px !important;
+  height: 30px;
+}
+
+.main-toggle-slider {
+  background: var(--p-primary) !important;
+  border-radius: 999px !important;
+  transition: transform 170ms var(--ease-out-emil) !important;
+}
+
+.main-toggle span {
+  font-size: 12px !important;
+  font-weight: 560 !important;
+  color: var(--p-muted) !important;
+}
+
+.main-toggle span.active {
+  color: var(--p-primary-fg) !important;
+}
+
+/* Switch moderno limpio (sin anillo azul ni pulgar fucsia) */
+.switch-small {
+  border: 1px solid var(--p-border-strong) !important;
+  background: var(--p-surface-2) !important;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.switch-small::after {
+  border: none !important;
+  background: var(--p-muted) !important;
+  transition: transform 170ms var(--ease-out-emil), background-color 150ms ease !important;
+}
+
+.switch-small.active {
+  background: var(--p-primary) !important;
+  border-color: var(--p-primary) !important;
+}
+
+.switch-small.active::after {
+  background: var(--p-primary-fg) !important;
+}
+
+/* ── Campos, Selectores y Menús Desplegables (Adiós .field-badge apilados) ── */
+.lang-column {
+  align-items: stretch !important;
+  gap: 4px !important;
+}
+
+.lang-title {
+  color: var(--p-muted) !important;
+  font-size: 11px !important;
+  font-weight: 550 !important;
+  text-align: left;
+  padding-left: 2px;
+}
+
+.separator-to {
+  color: var(--p-subtle) !important;
+  font-size: 12px !important;
+  padding-top: 18px !important;
+}
+
+.stacked-field {
+  align-items: stretch !important;
+}
+
+.field-badge {
+  border: none !important;
+  background: transparent !important;
+  color: var(--p-muted) !important;
+  font-size: 11px !important;
+  font-weight: 540 !important;
+  padding: 0 2px 3px !important;
+  margin-left: 0 !important;
+}
+
+.actions-grid {
+  gap: 8px !important;
+}
+
+.select-box,
+.field-value,
+.appearance-select,
+.appearance-input,
+.proxy-url-input {
+  border: 1px solid var(--p-border-strong) !important;
+  border-radius: 8px !important;
+  background: var(--p-surface) !important;
+  color: var(--p-text) !important;
+  font-size: 12.5px !important;
+  font-weight: 480 !important;
+  height: 34px !important;
+}
+
+.actions-grid .row-top-right .field-value,
+.actions-grid .row-bottom-right .field-value,
+.actions-grid .row-bottom-left .field-value,
+.actions-grid .row-full .field-value {
+  border-left: 1px solid var(--p-border-strong) !important;
+  border-radius: 8px !important;
+}
+
+.provider-btn {
+  background: var(--p-surface) !important;
+  color: var(--p-text) !important;
+  border: 1px solid var(--p-border-strong) !important;
+  border-radius: 8px !important;
+  height: 34px !important;
+  font-size: 12.5px !important;
+  font-weight: 550 !important;
+}
+
+.info-label,
+.appearance-label {
+  color: var(--p-text-2) !important;
+  font-size: 12.5px !important;
+  font-weight: 520 !important;
+}
+
+.info-icon {
+  color: var(--p-subtle) !important;
+}
+
+/* Tooltips neutros de estudio (adiós bloque fucsia) */
+.frontend-tooltip {
+  background: var(--p-surface) !important;
+  border: 1px solid var(--p-border-strong) !important;
+  border-radius: 10px !important;
+  box-shadow: var(--p-shadow-pop) !important;
+}
+
+.tooltip-main-text {
+  color: var(--p-text) !important;
+}
+
+.tooltip-sub-text {
+  color: var(--p-muted) !important;
+}
+
+/* Menús desplegables tipo popover flotante */
+.dropdown-menu {
+  margin-top: 4px !important;
+  border: 1px solid var(--p-border-strong) !important;
+  border-radius: 9px !important;
+  background: var(--p-surface) !important;
+  box-shadow: var(--p-shadow-pop) !important;
+  padding: 4px !important;
+}
+
+.search-sticky-container {
+  background: var(--p-surface) !important;
+  border-bottom: 1px solid var(--p-border) !important;
+  padding: 2px 2px 5px !important;
+  margin-bottom: 2px;
+}
+
+.lang-search-input {
+  background: var(--p-surface-2) !important;
+  color: var(--p-text) !important;
+  font-weight: 460 !important;
+  border-radius: 6px !important;
+  text-align: left !important;
+  padding: 5px 8px !important;
+}
+
+.lang-search-input::placeholder {
+  color: var(--p-subtle) !important;
+}
+
+.lang-scroll-list {
+  background: transparent !important;
+}
+
+.dropdown-item {
+  border-bottom: none !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  color: var(--p-text-2) !important;
+  font-weight: 460 !important;
+  padding: 6px 8px !important;
+}
+
+.dropdown-item.active {
+  background: var(--p-surface-2) !important;
+  color: var(--p-text) !important;
+  font-weight: 580 !important;
+}
+
+/* Error contextual limpio */
+.error-cap {
+  background: var(--p-danger-soft) !important;
+  color: var(--p-danger) !important;
+  border: 1px solid var(--p-danger) !important;
+  border-right: none !important;
+}
+
+.error-value {
+  background: var(--p-surface) !important;
+  border: 1px solid var(--p-danger) !important;
+}
+
+.error-text {
+  color: var(--p-danger) !important;
+  font-weight: 480 !important;
+}
+
+/* ── Vocabulario y Opciones: Filtros, Buscador, Botones y Tarjetas ── */
+.panel-bar {
+  display: block;
+}
+
+.toolbar {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+  flex-wrap: wrap !important;
+}
+
+.filters {
+  border: 1px solid var(--p-border) !important;
+  background: var(--p-surface-2) !important;
+  border-radius: 8px !important;
+  padding: 2px !important;
+  gap: 2px !important;
+}
+
+.filters button {
+  min-height: 28px !important;
+  height: 28px !important;
+  padding: 0 11px !important;
+  border-radius: 6px !important;
+  font-size: 12px !important;
+  font-weight: 540 !important;
+  color: var(--p-muted) !important;
+}
+
+.filters button[aria-pressed='true'] {
+  background: var(--p-surface) !important;
+  color: var(--p-text) !important;
+  box-shadow: var(--p-shadow-sm) !important;
+}
+
+.search-box {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--p-border-strong);
+  border-radius: 8px;
+  background: var(--p-surface);
+  flex: 1 1 210px;
+  max-width: 320px;
+}
+
+.search-box:focus-within {
+  border-color: var(--p-accent);
+  box-shadow: 0 0 0 2px var(--p-accent-soft);
+}
+
+.search-box .search-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--p-subtle);
+  flex-shrink: 0;
+}
+
+.search-box .search-input {
+  border: none !important;
+  background: transparent !important;
+  height: 100% !important;
+  padding: 0 !important;
+  box-shadow: none !important;
+  width: 100%;
+  outline: none;
+}
+
+.btn-primary,
+.btn-outline,
+.btn-danger-outline {
+  min-height: 32px !important;
+  height: 32px !important;
+  padding: 0 12px !important;
+  border-radius: 7px !important;
+  font-size: 12.5px !important;
+  font-weight: 550 !important;
+}
+
+.btn-primary {
+  background: var(--p-primary) !important;
+  border: 1px solid var(--p-primary) !important;
+  color: var(--p-primary-fg) !important;
+}
+
+.btn-outline,
+.btn-soft-toggle {
+  background: var(--p-surface) !important;
+  border: 1px solid var(--p-border-strong) !important;
+  color: var(--p-text-2) !important;
+}
+
+.btn-danger-outline {
+  background: transparent !important;
+  border: 1px solid var(--p-border-strong) !important;
+  color: var(--p-danger) !important;
+}
+
+.kind-badge,
+.kind-badge--word,
+.kind-badge--phrase,
+.lang-pair,
+.state-pill,
+.page-pill,
+.kbd-pill {
+  background: var(--p-surface-2) !important;
+  color: var(--p-text-2) !important;
+  border: 1px solid var(--p-border) !important;
+  font-weight: 550 !important;
+}
+
+.state-pill.is-active {
+  background: rgba(16, 185, 129, 0.12) !important;
+  color: #059669 !important;
+  border-color: rgba(16, 185, 129, 0.3) !important;
+}
+
+html[data-reader-theme='dark'] .state-pill.is-active {
+  color: #34d399 !important;
+}
+
+.setting-title-row strong {
+  color: var(--p-text) !important;
+  font-size: 14.5px !important;
+}
+
+.setting-copy p {
+  color: var(--p-muted) !important;
+  font-size: 13px !important;
+}
+
+.entry {
+  padding: 14px 16px !important;
+  gap: 10px !important;
+}
+
+.entry-text {
+  font-size: 16.5px !important;
+  line-height: 1.5 !important;
+  color: var(--p-text) !important;
+}
+
+.entry-text .ext-trans-container.ext-trans-flipped,
+.entry-text .ext-trans-fluid-container.ext-trans-fluid-flipped,
+.saved-translated,
+.page-url {
+  color: var(--p-trans-ink) !important;
+}
+
+.empty {
+  border: 1px dashed var(--p-border-strong) !important;
+  background: var(--p-surface) !important;
+  color: var(--p-muted) !important;
+  font-size: 13px !important;
+  padding: 32px 18px !important;
+}
+
+/* Fila de formulario Proxy CORS en Opciones */
+.proxy-form-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  align-items: center;
+}
+
+.proxy-url-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  padding: 0 10px;
+  outline: none;
+}
+
+.proxy-url-input:focus {
+  border-color: var(--p-accent) !important;
+  box-shadow: 0 0 0 2px var(--p-accent-soft);
+}
+
+.proxy-saved-msg {
+  display: block;
+  margin-top: 6px;
+  color: var(--p-muted);
+  font-size: 12px;
+}
+
+.proxy-saved-msg:empty {
+  display: none;
+}
+
+/* Ayuda plegable discreta de Anki en Vocabulario */
+.quiet-help {
+  border-top: 1px solid var(--p-border);
+  padding-top: 12px;
+  color: var(--p-muted);
+  font-size: 12.5px;
+}
+
+.quiet-help summary {
+  cursor: pointer;
+  font-weight: 540;
+  user-select: none;
+}
+
+.quiet-help p {
+  margin-top: 6px;
+  line-height: 1.5;
+}
+
+.footer {
+  font-size: 11px !important;
+  color: var(--p-subtle) !important;
+}
+
+.footer:empty {
+  display: none !important;
+}
+
+/* ── Ergonomía Táctil y Hover Gating ── */
 .languages-grid,
 .actions-grid,
 .lang-column,
@@ -43,7 +727,6 @@ body {
   overflow-wrap: anywhere;
 }
 
-/* Evitar que iOS Safari haga auto-zoom extra al enfocar campos (16px mínimo en táctil) */
 @media (pointer: coarse) {
   input,
   textarea,
@@ -52,7 +735,8 @@ body {
   .lang-search-input,
   .appearance-input,
   .appearance-select,
-  .search-input {
+  .search-input,
+  .proxy-url-input {
     font-size: 16px !important;
   }
 }
@@ -72,28 +756,60 @@ button,
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
-  transition: transform 140ms var(--ease-out-emil), opacity 140ms ease;
+  transition: transform 120ms var(--ease-out-emil), background-color 120ms ease, color 120ms ease;
 }
 
-button:active,
+button:active:not(:disabled),
 [role='switch']:active,
 .provider-btn:active {
   transform: scale(0.97);
 }
 
-/* En viewports muy estrechos (320px–345px, p.ej. iPhone 11 al 125% de zoom = 331px) */
+@media (hover: hover) and (pointer: fine) {
+  .history-link:hover,
+  .settings-btn:hover,
+  .dropdown-item:hover,
+  .btn-outline:hover:not(:disabled),
+  .appearance-tab:hover {
+    background: var(--p-hover) !important;
+    color: var(--p-text) !important;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--p-primary-hover) !important;
+    border-color: var(--p-primary-hover) !important;
+  }
+  .btn-danger-ghost:hover:not(:disabled),
+  .entry-remove:hover:not(:disabled),
+  .btn-danger-outline:hover:not(:disabled) {
+    background: var(--p-danger-soft) !important;
+    color: var(--p-danger) !important;
+    border-color: transparent !important;
+  }
+}
+
+@media (max-width: 640px) {
+  .toolbar,
+  .toolbar-actions {
+    align-items: stretch !important;
+  }
+  .search-box {
+    max-width: none;
+    width: 100%;
+  }
+}
+
 @media (max-width: 355px) {
   .popup-shell {
-    padding: 10px 10px 16px !important;
+    padding: 10px 10px 12px !important;
   }
   .languages-grid {
     gap: 6px !important;
   }
   .select-box,
   .provider-btn {
-    padding-left: 8px !important;
-    padding-right: 8px !important;
-    font-size: 13px !important;
+    padding-left: 7px !important;
+    padding-right: 7px !important;
+    font-size: 12px !important;
   }
   .appearance-row {
     flex-wrap: wrap;

@@ -103,9 +103,9 @@ const DEFAULT_TYPO: TypoPrefs = {
 };
 
 const THEME_CHROME_COLORS: Record<TypoPrefs['theme'], string> = {
-  light: '#faf9f6',
-  sepia: '#f4ede1',
-  dark: '#0c0e13',
+  light: '#fafafa',
+  sepia: '#f4eee3',
+  dark: '#111113',
 };
 
 const $ = <T extends HTMLElement>(id: string): T => {
@@ -205,6 +205,15 @@ function applyTypoPrefs(prefs: TypoPrefs): void {
     localStorage.setItem(TYPO_PREFS_KEY, JSON.stringify(prefs));
   } catch {
     // ignore
+  }
+
+  for (const frameId of ['popupIframe', 'sheetIframe']) {
+    const frame = document.getElementById(frameId) as HTMLIFrameElement | null;
+    try {
+      frame?.contentWindow?.postMessage({ type: 'tr1409:theme', theme: prefs.theme }, '*');
+    } catch {
+      // ignore
+    }
   }
   highlightPainter?.scheduleRefresh();
 }
@@ -524,6 +533,7 @@ function stepDocSearchMatch(delta: 1 | -1): void {
 
 function openDocSearch(): void {
   if (!activeDoc) return;
+  delete document.body.dataset.chromeHidden;
   closeAllOverlays();
   const bar = $('docSearchBar');
   const input = $<HTMLInputElement>('docSearchInput');
@@ -681,10 +691,8 @@ function renderDocumentIntoStage(
     extLink.href = doc.sourceUrl;
     extLink.target = '_blank';
     extLink.rel = 'noopener noreferrer';
+    extLink.className = 'reader-source-link';
     extLink.textContent = 'Original ↗';
-    extLink.style.color = 'var(--r-klein)';
-    extLink.style.fontWeight = '600';
-    extLink.style.textDecoration = 'none';
     metaEl.append(extLink);
   }
 
@@ -712,6 +720,7 @@ function renderDocumentIntoStage(
   $('homeHub').classList.add('is-hidden');
   $('readerStage').classList.remove('is-hidden');
   $('readerDock').classList.remove('is-hidden');
+  delete document.body.dataset.chromeHidden;
 
   void loadAnnotationsForActiveDoc();
 
@@ -752,7 +761,8 @@ function showHomeHub(pushHistory = true): void {
   }
 
   delete document.body.dataset.reading;
-  $('navHomeLabel').textContent = 'Lector';
+  delete document.body.dataset.chromeHidden;
+  $('navHomeLabel').textContent = '1409';
   $('openTypoBtn').classList.add('is-hidden');
   $('openSearchBtn').classList.add('is-hidden');
   $('toggleBookmarkBtn').classList.add('is-hidden');
@@ -774,10 +784,9 @@ function renderLibraryItemsInto(
 ): void {
   container.replaceChildren();
   if (items.length === 0) {
-    const empty = document.createElement('p');
-    empty.style.color = 'var(--r-muted)';
-    empty.style.fontSize = '13.5px';
-    empty.textContent = 'Tus lecturas recientes aparecerán aquí.';
+    const empty = document.createElement('div');
+    empty.className = 'library-empty';
+    empty.textContent = 'Aún no hay lecturas guardadas.';
     container.append(empty);
     return;
   }
@@ -846,12 +855,16 @@ function renderLibraryItemsInto(
 
 async function refreshHomeLibraryUi(): Promise<void> {
   const items = await listLibrarySummaries();
-  const section = $('homeLibrarySection');
   const listEl = $('homeLibraryList');
-  section.classList.toggle('is-hidden', items.length === 0);
-  if (items.length > 0) {
-    renderLibraryItemsInto(listEl, items.slice(0, 12));
+  const countEl = document.getElementById('homeLibraryCount');
+  const clearBtn = document.getElementById('clearLibraryHomeBtn');
+  if (countEl) countEl.textContent = items.length > 0 ? String(items.length) : '';
+  if (clearBtn) {
+    clearBtn.classList.toggle('is-hidden', items.length === 0);
+    delete clearBtn.dataset.armed;
+    clearBtn.textContent = 'Limpiar';
   }
+  renderLibraryItemsInto(listEl, items.slice(0, 15));
 }
 
 // ---------------------------------------------------------------------------
@@ -877,9 +890,15 @@ function syncBackdropState(): void {
   const isMobile = window.matchMedia('(max-width: 640px)').matches;
   const anyOpen =
     $('sheetPanel').dataset.open === 'true' ||
-    $('popupPopover').dataset.open === 'true' ||
     $('noteEditorModal').dataset.open === 'true' ||
-    (isMobile && $('typoPopover').dataset.open === 'true');
+    (isMobile && ($('typoPopover').dataset.open === 'true' || $('popupPopover').dataset.open === 'true'));
+  if (
+    anyOpen ||
+    $('popupPopover').dataset.open === 'true' ||
+    $('typoPopover').dataset.open === 'true'
+  ) {
+    delete document.body.dataset.chromeHidden;
+  }
   setOverlayState($('overlayBackdrop'), anyOpen);
 }
 
@@ -1154,17 +1173,12 @@ function renderStudyNotebookInto(body: HTMLElement): void {
         ]),
       );
 
-      const summary = document.createElement('div');
-      summary.className = 'study-summary-line';
-      summary.innerHTML = `<span class="study-summary-dot" aria-hidden="true"></span><span>${filtered.length} ${filtered.length === 1 ? 'anotación' : 'anotaciones'} · toca cualquiera para saltar al texto</span>`;
-      root.append(summary);
-
       const list = document.createElement('div');
       list.className = 'study-list';
 
       for (const item of filtered) {
         const card = document.createElement('article');
-        card.className = 'study-card';
+        card.className = `study-card is-${item.color}`;
 
         const head = document.createElement('div');
         head.className = 'study-card-head';
@@ -1172,18 +1186,11 @@ function renderStudyNotebookInto(body: HTMLElement): void {
         const meta = document.createElement('div');
         meta.className = 'study-card-meta';
 
-        const colorPill = document.createElement('span');
-        colorPill.className = `study-color-pill is-${item.color}`;
-        colorPill.textContent = getHighlightColorLabel(item.color).split(' ')[0]!;
-        meta.append(colorPill);
-
-        if (item.sectionTitle) {
-          const sec = document.createElement('span');
-          sec.className = 'study-section-tag';
-          sec.textContent = item.sectionTitle;
-          sec.title = item.sectionTitle;
-          meta.append(sec);
-        }
+        const sec = document.createElement('span');
+        sec.className = 'study-section-tag';
+        sec.textContent = item.sectionTitle || getHighlightColorLabel(item.color).split(' ')[0]!;
+        if (item.sectionTitle) sec.title = item.sectionTitle;
+        meta.append(sec);
 
         const actions = document.createElement('div');
         actions.className = 'study-card-actions';
@@ -1191,7 +1198,7 @@ function renderStudyNotebookInto(body: HTMLElement): void {
         const editBtn = document.createElement('button');
         editBtn.type = 'button';
         editBtn.className = 'study-card-icon-btn';
-        editBtn.textContent = item.note.trim() ? '✎ Editar' : '+ Nota';
+        editBtn.textContent = item.note.trim() ? 'Editar' : '+ Nota';
         editBtn.addEventListener('click', (e) => {
           e.stopPropagation();
           openNoteEditorModal(item.id);
@@ -1227,10 +1234,7 @@ function renderStudyNotebookInto(body: HTMLElement): void {
         if (item.note.trim()) {
           const noteDiv = document.createElement('div');
           noteDiv.className = 'study-note-box';
-          const lbl = document.createElement('span');
-          lbl.className = 'study-note-label';
-          lbl.textContent = 'Nota';
-          noteDiv.append(lbl, document.createTextNode(item.note.trim()));
+          noteDiv.textContent = item.note.trim();
           card.append(noteDiv);
         }
 
@@ -1281,7 +1285,7 @@ function renderStudyNotebookInto(body: HTMLElement): void {
         meta.className = 'study-card-meta';
 
         const pctBadge = document.createElement('span');
-        pctBadge.className = 'study-color-pill is-pink';
+        pctBadge.className = 'study-pct-pill';
         pctBadge.textContent = `${Math.round(bm.scrollProgress * 100)}%`;
         meta.append(pctBadge);
 
@@ -1298,17 +1302,39 @@ function renderStudyNotebookInto(body: HTMLElement): void {
         const labelBtn = document.createElement('button');
         labelBtn.type = 'button';
         labelBtn.className = 'study-card-icon-btn';
-        labelBtn.textContent = bm.label ? '✎ Etiqueta' : '+ Etiqueta';
+        labelBtn.textContent = bm.label ? 'Etiqueta' : '+ Etiqueta';
         labelBtn.addEventListener('click', (e) => {
           e.stopPropagation();
-          const next = prompt('Etiqueta opcional para este marcador:', bm.label ?? '');
-          if (next === null) return;
-          const updated: BookmarkRecord = { ...bm, label: next.trim() || undefined };
-          activeBookmarks = activeBookmarks.map((x) => (x.id === bm.id ? updated : x));
-          void saveBookmark(updated).then(() => {
-            highlightPainter?.setBookmarks(activeBookmarks);
-            renderStudyNotebookInto(body);
+          if (card.querySelector('input.study-inline-input')) return;
+          const input = document.createElement('input');
+          input.type = 'text';
+          input.className = 'study-inline-input';
+          input.maxLength = 100;
+          input.placeholder = 'Etiqueta del marcador…';
+          input.value = bm.label ?? '';
+          input.addEventListener('click', (ev) => ev.stopPropagation());
+          const commit = (): void => {
+            const updated: BookmarkRecord = { ...bm, label: input.value.trim() || undefined };
+            activeBookmarks = activeBookmarks.map((x) => (x.id === bm.id ? updated : x));
+            void saveBookmark(updated).then(() => {
+              highlightPainter?.setBookmarks(activeBookmarks);
+              renderStudyNotebookInto(body);
+            });
+          };
+          input.addEventListener('keydown', (ev) => {
+            ev.stopPropagation();
+            if (ev.key === 'Enter') {
+              ev.preventDefault();
+              commit();
+            } else if (ev.key === 'Escape') {
+              ev.preventDefault();
+              renderStudyNotebookInto(body);
+            }
           });
+          input.addEventListener('blur', commit, { once: true });
+          head.after(input);
+          input.focus();
+          input.select();
         });
 
         const delBtn = document.createElement('button');
@@ -1336,7 +1362,7 @@ function renderStudyNotebookInto(body: HTMLElement): void {
           lblEl.style.borderTop = 'none';
           lblEl.style.paddingTop = '0';
           lblEl.style.fontWeight = '600';
-          lblEl.style.color = '#499bff';
+          lblEl.style.color = 'var(--r-text)';
           lblEl.textContent = bm.label;
           card.append(lblEl);
         }
@@ -1374,11 +1400,6 @@ function renderStudyNotebookInto(body: HTMLElement): void {
     }
     root.append(tocList);
   }
-
-  const signoff = document.createElement('div');
-  signoff.className = 'study-signoff';
-  signoff.textContent = '1409 · Cuaderno de lectura · LOCAL';
-  root.append(signoff);
 
   body.append(root);
 }
@@ -1803,6 +1824,10 @@ async function boot(): Promise<void> {
       }
       if (!$('docSearchBar').classList.contains('is-hidden')) {
         closeDocSearch();
+        return;
+      }
+      if (document.body.dataset.chromeHidden === '1') {
+        delete document.body.dataset.chromeHidden;
       }
       return;
     }
@@ -1824,13 +1849,15 @@ async function boot(): Promise<void> {
   });
 
   document.addEventListener('pointerdown', (e) => {
+    if (isMobileViewport()) return;
+    const target = e.target as Element | null;
     const typo = $('typoPopover');
-    if (
-      !isMobileViewport() &&
-      typo.dataset.open === 'true' &&
-      !(e.target as Element | null)?.closest('#typoPopover, #openTypoBtn')
-    ) {
+    if (typo.dataset.open === 'true' && !target?.closest('#typoPopover, #openTypoBtn')) {
       setOverlayState(typo, false);
+    }
+    const pop = $('popupPopover');
+    if (pop.dataset.open === 'true' && !target?.closest('#popupPopover, #openPopupBtn')) {
+      setOverlayState(pop, false);
     }
   });
 
@@ -1942,17 +1969,17 @@ async function boot(): Promise<void> {
   const syncComposerIntent = (): void => {
     const val = composerInput.value;
     if (!val.trim()) {
-      modeBadge.textContent = 'URL o texto';
-      modeBadge.className = 'composer-detect-pill';
-      submitLabel.textContent = 'Abrir en lector';
+      modeBadge.textContent = '';
+      modeBadge.classList.add('is-hidden');
+      submitLabel.textContent = 'Abrir';
     } else if (isLikelySingleUrlInput(val)) {
-      modeBadge.textContent = 'Enlace web';
-      modeBadge.className = 'composer-detect-pill is-url';
+      modeBadge.textContent = 'Enlace';
+      modeBadge.classList.remove('is-hidden');
       submitLabel.textContent = 'Abrir URL';
     } else {
-      modeBadge.textContent = 'Texto · Markdown';
-      modeBadge.className = 'composer-detect-pill is-text';
-      submitLabel.textContent = 'Leer texto';
+      modeBadge.textContent = 'Texto';
+      modeBadge.classList.remove('is-hidden');
+      submitLabel.textContent = 'Leer';
     }
   };
 
@@ -2025,10 +2052,23 @@ async function boot(): Promise<void> {
     void openComposerInput(DEMO_MARKDOWN, 'Reading Without Borders · Guía 1409');
   });
 
-  $('clearLibraryHomeBtn').addEventListener('click', () => {
-    if (confirm('¿Vaciar las lecturas recientes de este navegador?')) {
-      void Promise.all([clearAllDocuments(), clearAllAnnotations()]).then(refreshHomeLibraryUi);
+  let clearLibraryTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearLibBtn = $('clearLibraryHomeBtn');
+  clearLibBtn.addEventListener('click', () => {
+    if (clearLibBtn.dataset.armed !== '1') {
+      clearLibBtn.dataset.armed = '1';
+      clearLibBtn.textContent = '¿Confirmar?';
+      if (clearLibraryTimer !== undefined) clearTimeout(clearLibraryTimer);
+      clearLibraryTimer = setTimeout(() => {
+        delete clearLibBtn.dataset.armed;
+        clearLibBtn.textContent = 'Limpiar';
+      }, 3200);
+      return;
     }
+    if (clearLibraryTimer !== undefined) clearTimeout(clearLibraryTimer);
+    delete clearLibBtn.dataset.armed;
+    clearLibBtn.textContent = 'Limpiar';
+    void Promise.all([clearAllDocuments(), clearAllAnnotations()]).then(refreshHomeLibraryUi);
   });
 
   // Mensajes desde popup.html / vocabulary.html / options.html
@@ -2047,15 +2087,39 @@ async function boot(): Promise<void> {
     }
   });
 
-  // Progreso de scroll y estado del botón de marcador
+  // Progreso de scroll, estado del marcador y auto-ocultación inmersiva de barras al leer
+  let lastScrollY = window.scrollY;
+  const canHideReadingChrome = (): boolean =>
+    Boolean(activeDoc) &&
+    $('docSearchBar').classList.contains('is-hidden') &&
+    $('selectionPill').classList.contains('is-hidden') &&
+    $('popupPopover').dataset.open !== 'true' &&
+    $('typoPopover').dataset.open !== 'true' &&
+    $('sheetPanel').dataset.open !== 'true' &&
+    $('noteEditorModal').dataset.open !== 'true';
+
   window.addEventListener(
     'scroll',
     () => {
-      if (!activeDoc) return;
+      if (!activeDoc) {
+        lastScrollY = window.scrollY;
+        return;
+      }
+      const curY = Math.max(0, window.scrollY);
       const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
-      const progress = maxScroll > 40 ? Math.max(0, Math.min(1, window.scrollY / maxScroll)) : 0;
+      const progress = maxScroll > 40 ? Math.max(0, Math.min(1, curY / maxScroll)) : 0;
       $('readingProgressBar').style.width = `${Math.round(progress * 100)}%`;
       syncViewportBookmarkButtonState();
+
+      const delta = curY - lastScrollY;
+      if (curY < 56 || !canHideReadingChrome()) {
+        delete document.body.dataset.chromeHidden;
+      } else if (delta > 12 && maxScroll - curY > 48) {
+        document.body.dataset.chromeHidden = '1';
+      } else if (delta < -10) {
+        delete document.body.dataset.chromeHidden;
+      }
+      lastScrollY = curY;
 
       if (scrollSaveTimer !== undefined) clearTimeout(scrollSaveTimer);
       const docId = activeDoc.id;

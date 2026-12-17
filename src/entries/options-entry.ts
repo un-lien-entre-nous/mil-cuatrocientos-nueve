@@ -4,6 +4,9 @@
  */
 
 import { getCustomCorsProxy, setCustomCorsProxy } from '../bridge/cors-proxies';
+import { installPanelThemeSync } from '../reader/panel-theme';
+
+installPanelThemeSync();
 
 document.addEventListener(
   'click',
