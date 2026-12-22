@@ -10,11 +10,34 @@
  */
 
 export const CUSTOM_CORS_PROXY_KEY = '__tr1409_web_cors_proxy';
+/** Cabecera usada para pasar cabeceras reenviables al proxy propio (Cloudflare Worker / similar). */
+export const FORWARD_HEADERS_HEADER = 'X-1409-Forward-Headers';
 
 export interface ProxyHop {
   name: string;
   buildUrl: (targetUrl: string) => string;
   unwrap?: (response: Response) => Promise<{ body: string; status: number; finalUrl?: string }>;
+  /** Indica si el proxy admite reenviar cabeceras personalizadas (ej. User-Agent / Referer en proxy propio). */
+  supportsHeaders?: boolean;
+  /** Construye el `RequestInit` para reenviar cabeceras cuando `supportsHeaders` es true. */
+  buildRequestInit?: (targetUrl: string, headers?: Record<string, string>) => RequestInit;
+}
+
+export interface HtmlPageHopsOptions {
+  /** Si es true, devuelve únicamente proxies capaces de reenviar cabeceras personalizadas. */
+  requireHeaders?: boolean;
+}
+
+function buildCustomProxyRequestInit(
+  _targetUrl: string,
+  headers?: Record<string, string>,
+): RequestInit {
+  if (!headers || Object.keys(headers).length === 0) return {};
+  return {
+    headers: {
+      [FORWARD_HEADERS_HEADER]: JSON.stringify(headers),
+    },
+  };
 }
 
 /** Lee el proxy CORS opcional configurado por el usuario en el navegador. */
@@ -87,19 +110,22 @@ export function getRawCorsHops(): ProxyHop[] {
 }
 
 /** Proxies para extracción de páginas web completas (incluye sobre JSON de AllOrigins). */
-export function getHtmlPageHops(): ProxyHop[] {
+export function getHtmlPageHops(options: HtmlPageHopsOptions = {}): ProxyHop[] {
   const hops: ProxyHop[] = [];
   const custom = getCustomCorsProxy();
   if (custom) {
     hops.push({
       name: 'Proxy propio',
       buildUrl: (u) => formatCustomProxyUrl(custom, u),
+      supportsHeaders: true,
+      buildRequestInit: buildCustomProxyRequestInit,
     });
   }
   hops.push(
     {
       name: 'AllOrigins JSON',
       buildUrl: (u) => `https://api.allorigins.win/get?url=${encodeURIComponent(u)}`,
+      supportsHeaders: false,
       unwrap: async (res) => {
         const data = (await res.json()) as {
           contents?: string | null;
@@ -119,15 +145,21 @@ export function getHtmlPageHops(): ProxyHop[] {
     {
       name: 'CodeTabs',
       buildUrl: (u) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`,
+      supportsHeaders: false,
     },
     {
       name: 'AllOrigins Raw',
       buildUrl: (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`,
+      supportsHeaders: false,
     },
     {
       name: 'CorsProxy',
       buildUrl: (u) => `https://corsproxy.io/?url=${encodeURIComponent(u)}`,
+      supportsHeaders: false,
     },
   );
+  if (options.requireHeaders) {
+    return hops.filter((hop) => hop.supportsHeaders === true);
+  }
   return hops;
 }

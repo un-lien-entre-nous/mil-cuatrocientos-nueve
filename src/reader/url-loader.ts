@@ -10,6 +10,9 @@
 import { getHtmlPageHops } from '../bridge/cors-proxies';
 import { extractArticleFromHtml, type ExtractedWebArticle } from './article-extractor';
 import { renderMarkdownDocument, renderPlainTextDocument } from './markdown-renderer';
+import type { BpcRule } from './paywall/bpc-rules';
+import { applyBpcDomCleanup } from './paywall/dom-cleanup';
+import { buildRequestProfile, findRuleForUrl } from './paywall/rule-matcher';
 
 export interface LoadedUrlDocument extends ExtractedWebArticle {
   finalUrl: string;
@@ -121,6 +124,15 @@ async function tryJinaReaderFallback(targetUrl: string): Promise<LoadedUrlDocume
   }
 }
 
+function extractArticleWithOptionalBpc(
+  rawHtml: string,
+  pageUrl: string,
+  bpcRule: BpcRule | null,
+): ExtractedWebArticle {
+  const cleanedHtml = bpcRule ? applyBpcDomCleanup(rawHtml, bpcRule, pageUrl) : rawHtml;
+  return extractArticleFromHtml(cleanedHtml, pageUrl);
+}
+
 export async function fetchUrlForReader(
   rawUrl: string,
   onProgress?: (statusText: string) => void,
@@ -144,64 +156,139 @@ export async function fetchUrlForReader(
     };
   }
 
-  // 1. Intento directo rápido (funciona en raw.githubusercontent.com, blogs estáticos con CORS *)
-  try {
-    onProgress?.(`Conectando con ${host}…`);
-    const directRes = await fetch(targetUrl, { signal: AbortSignal.timeout(6500) });
-    if (directRes.ok) {
-      const ct = directRes.headers.get('content-type') ?? '';
-      const text = await directRes.text();
-      if (text.trim().length > 0) {
-        if (looksLikeMarkdownUrl(targetUrl, ct)) {
-          const rendered = renderMarkdownDocument(text, {
-            fallbackTitle: host,
-            baseUrl: targetUrl,
-          });
-          return {
-            title: rendered.title,
-            siteName: host,
-            faviconUrl: new URL('/favicon.ico', targetUrl).href,
-            readerHtml: rendered.html,
-            sanitizedFullHtml: rendered.html,
-            toc: rendered.toc,
-            wordCount: rendered.wordCount,
-            finalUrl: directRes.url || targetUrl,
-            via: 'Directo',
-          };
-        }
-        if (looksLikePlainTextUrl(targetUrl, ct)) {
-          const rendered = renderPlainTextDocument(text, host);
-          return {
-            title: rendered.title,
-            siteName: host,
-            faviconUrl: new URL('/favicon.ico', targetUrl).href,
-            readerHtml: rendered.html,
-            sanitizedFullHtml: rendered.html,
-            toc: rendered.toc,
-            wordCount: rendered.wordCount,
-            finalUrl: directRes.url || targetUrl,
-            via: 'Directo (.txt)',
-          };
-        }
-        const extracted = extractArticleFromHtml(text, directRes.url || targetUrl);
-        if (extracted.wordCount >= 20) {
-          return {
-            ...extracted,
-            finalUrl: directRes.url || targetUrl,
-            via: 'Directo',
-          };
+  // 0.5 Regla opcional de Bypass Paywalls Clean (lazy-load, sin cookies)
+  const bpcRule = await findRuleForUrl(targetUrl).catch(() => null);
+  const bpcProfile = bpcRule ? buildRequestProfile(bpcRule, host) : null;
+  const hasProfileHeaders =
+    bpcProfile !== null && Object.keys(bpcProfile.headers).length > 0;
+  const errors: string[] = [];
+
+  if (bpcRule && bpcProfile && hasProfileHeaders) {
+    // Intento directo con cabeceras de perfil (útil si el sitio expone CORS abierto)
+    try {
+      onProgress?.(`Conectando con ${host}…`);
+      const directProfileRes = await fetch(targetUrl, {
+        headers: bpcProfile.headers,
+        signal: AbortSignal.timeout(6500),
+      });
+      if (directProfileRes.ok) {
+        const text = await directProfileRes.text();
+        if (text.trim().length > 0) {
+          const resolvedUrl = directProfileRes.url || targetUrl;
+          const extracted = extractArticleWithOptionalBpc(text, resolvedUrl, bpcRule);
+          if (extracted.wordCount >= 20) {
+            return {
+              ...extracted,
+              finalUrl: resolvedUrl,
+              via: `BPC · ${bpcProfile.label} · Directo`,
+            };
+          }
         }
       }
+    } catch {
+      // Bloqueo CORS o cabeceras restringidas por el navegador
     }
-  } catch {
-    // Bloqueo CORS esperado en la mayoría de dominios: pasamos a la cascada de proxies
+
+    // Proxies que admiten reenvío de cabeceras (ej. proxy propio)
+    const headerHops = getHtmlPageHops({ requireHeaders: true });
+    for (const hop of headerHops) {
+      try {
+        onProgress?.(`Abriendo ${host} vía ${hop.name}…`);
+        const init = hop.buildRequestInit?.(targetUrl, bpcProfile.headers) ?? {};
+        const res = await fetch(hop.buildUrl(targetUrl), {
+          ...init,
+          signal: AbortSignal.timeout(11000),
+        });
+        if (!res.ok) {
+          errors.push(`${hop.name}: HTTP ${res.status}`);
+          continue;
+        }
+        const unwrapped = hop.unwrap
+          ? await hop.unwrap(res)
+          : { body: await res.text(), status: res.status, finalUrl: targetUrl };
+        const rawBody = unwrapped.body ?? '';
+        if (!rawBody.trim()) {
+          errors.push(`${hop.name}: respuesta vacía`);
+          continue;
+        }
+        const resolvedUrl = unwrapped.finalUrl || targetUrl;
+        const article = extractArticleWithOptionalBpc(rawBody, resolvedUrl, bpcRule);
+        if (article.wordCount >= 18) {
+          return {
+            ...article,
+            finalUrl: resolvedUrl,
+            via: `BPC · ${bpcProfile.label} · ${hop.name}`,
+          };
+        }
+        errors.push(`${hop.name}: contenido dinámico insuficiente (${article.wordCount} palabras)`);
+      } catch (err) {
+        errors.push(`${hop.name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  // 1. Intento directo rápido (funciona en raw.githubusercontent.com, blogs estáticos con CORS *)
+  if (!hasProfileHeaders) {
+    try {
+      onProgress?.(`Conectando con ${host}…`);
+      const directRes = await fetch(targetUrl, { signal: AbortSignal.timeout(6500) });
+      if (directRes.ok) {
+        const ct = directRes.headers.get('content-type') ?? '';
+        const text = await directRes.text();
+        if (text.trim().length > 0) {
+          if (looksLikeMarkdownUrl(targetUrl, ct)) {
+            const rendered = renderMarkdownDocument(text, {
+              fallbackTitle: host,
+              baseUrl: targetUrl,
+            });
+            return {
+              title: rendered.title,
+              siteName: host,
+              faviconUrl: new URL('/favicon.ico', targetUrl).href,
+              readerHtml: rendered.html,
+              sanitizedFullHtml: rendered.html,
+              toc: rendered.toc,
+              wordCount: rendered.wordCount,
+              finalUrl: directRes.url || targetUrl,
+              via: 'Directo',
+            };
+          }
+          if (looksLikePlainTextUrl(targetUrl, ct)) {
+            const rendered = renderPlainTextDocument(text, host);
+            return {
+              title: rendered.title,
+              siteName: host,
+              faviconUrl: new URL('/favicon.ico', targetUrl).href,
+              readerHtml: rendered.html,
+              sanitizedFullHtml: rendered.html,
+              toc: rendered.toc,
+              wordCount: rendered.wordCount,
+              finalUrl: directRes.url || targetUrl,
+              via: 'Directo (.txt)',
+            };
+          }
+          const resolvedUrl = directRes.url || targetUrl;
+          const extracted = extractArticleWithOptionalBpc(text, resolvedUrl, bpcRule);
+          if (extracted.wordCount >= 20) {
+            return {
+              ...extracted,
+              finalUrl: resolvedUrl,
+              via: bpcProfile ? `BPC · ${bpcProfile.label} · Directo` : 'Directo',
+            };
+          }
+        }
+      }
+    } catch {
+      // Bloqueo CORS esperado en la mayoría de dominios: pasamos a la cascada de proxies
+    }
   }
 
   // 2. Cascada automática de proxies CORS
   const hops = getHtmlPageHops();
-  const errors: string[] = [];
 
   for (const hop of hops) {
+    // Si ya probamos este proxy con cabeceras BPC, no repetir la petición
+    if (hasProfileHeaders && hop.supportsHeaders) continue;
     try {
       onProgress?.(`Abriendo ${host} vía ${hop.name}…`);
       const res = await fetch(hop.buildUrl(targetUrl), {
@@ -241,12 +328,12 @@ export async function fetchUrlForReader(
         };
       }
 
-      const article = extractArticleFromHtml(rawBody, resolvedUrl);
+      const article = extractArticleWithOptionalBpc(rawBody, resolvedUrl, bpcRule);
       if (article.wordCount >= 18) {
         return {
           ...article,
           finalUrl: resolvedUrl,
-          via: hop.name,
+          via: bpcProfile ? `BPC · ${bpcProfile.label} · ${hop.name}` : hop.name,
         };
       }
       errors.push(`${hop.name}: contenido dinámico insuficiente (${article.wordCount} palabras)`);
