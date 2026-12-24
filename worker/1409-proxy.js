@@ -298,15 +298,19 @@ async function solveDataDomeWith2Captcha({ captchaUrl, pageUrl, userAgent, apiKe
   let finalCaptchaUrl = captchaUrl;
   let finalUserAgent = userAgent;
   let probe = null;
+  let probeNote = '';
   if (/[?&]t=bv(&|$)/.test(captchaUrl) && typeof browser === 'function') {
     try {
       probe = await browser();
       if (probe && probe.captchaUrl && !/[?&]t=bv(&|$)/.test(probe.captchaUrl)) {
         finalCaptchaUrl = probe.captchaUrl;
         if (probe.userAgent) finalUserAgent = probe.userAgent;
+        probeNote = 'proxy-fe';
+      } else {
+        probeNote = 'proxy-fail:' + JSON.stringify(probe || {}).slice(0, 160);
       }
-    } catch {
-      /* seguir con la URL original */
+    } catch (e) {
+      probeNote = 'proxy-err:' + String((e && e.message) || e).slice(0, 100);
     }
   }
   const task = {
@@ -328,9 +332,9 @@ async function solveDataDomeWith2Captcha({ captchaUrl, pageUrl, userAgent, apiKe
       (code ? `${code}${createData.errorDescription ? ' (' + createData.errorDescription + ')' : ''}` : '') ||
       (createData && createData.errorDescription) ||
       `HTTP ${createResp.status} ${JSON.stringify(createData || {}).slice(0, 120)}`;
-    // Diagnóstico: incluir el task enviado (sin la API key) para ver qué parámetro falla.
-    const dbg = JSON.stringify({ ...task, captchaUrl: (task.captchaUrl || '').slice(0, 140) });
-    throw new Error(`2captcha createTask: ${msg} | task=${dbg}`);
+    // Diagnóstico: código de error, t= de la URL enviada y resultado del probe por proxy.
+    const tUsed = (/[?&]t=([a-z]+)/.exec(finalCaptchaUrl) || [])[1] || '?';
+    throw new Error(`2captcha createTask: ${msg} | t=${tUsed} ${probeNote}`);
   }
   const taskId = createData.taskId;
 
@@ -388,7 +392,10 @@ async function runBrowserScript(env, code, timeout = 90000) {
     if (!data) return { text };
     const r = data.result ?? data;
     if (r && typeof r === 'object' && !Array.isArray(r)) return r;
-    if (typeof r === 'string') return { html: r };
+    if (typeof r === 'string') {
+      try { const p = JSON.parse(r); if (p && typeof p === 'object') return p; } catch {}
+      return { html: r };
+    }
     return { text };
   } catch (err) {
     return { error: String((err && err.message) || err).slice(0, 200) };
@@ -416,7 +423,7 @@ async function probeDataDomeViaProxy(env, target, proxy) {
       const pg = await ctx.newPage();
       try {
         await pg.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-        await pg.waitForTimeout(4000);
+        await pg.waitForTimeout(7000);
         const html = await pg.content();
         return { html, ua: await pg.evaluate(() => navigator.userAgent) };
       } finally {
@@ -427,7 +434,14 @@ async function probeDataDomeViaProxy(env, target, proxy) {
   const r = await runBrowserScript(env, code, 90000);
   if (!r || r.error) return r || { error: 'sin resultado' };
   const captchaUrl = extractDataDomeCaptchaUrl(r.html || '');
-  return { captchaUrl, userAgent: r.ua };
+  return {
+    captchaUrl,
+    userAgent: r.ua,
+    // diagnóstico compacto: estado del HTML obtenido vía proxy
+    htmlLen: (r.html || '').length,
+    title: ((r.html || '').match(/<title[^>]*>([^<]*)</i) || [])[1] || '',
+    cf: /just a moment|cf-browser-verification|challenge-platform/i.test(r.html || ''),
+  };
 }
 
 /** Carga la página a través del proxy (IP no marcada) y devuelve el HTML. */
