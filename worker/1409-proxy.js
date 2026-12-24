@@ -307,7 +307,7 @@ async function solveDataDomeWith2Captcha({ captchaUrl, pageUrl, userAgent, apiKe
         if (probe.userAgent) finalUserAgent = probe.userAgent;
         probeNote = 'proxy-fe';
       } else {
-        probeNote = 'proxy-fail:' + JSON.stringify(probe || {}).slice(0, 160);
+        probeNote = 'proxy-fail:' + JSON.stringify(probe || {}).slice(0, 220);
       }
     } catch (e) {
       probeNote = 'proxy-err:' + String((e && e.message) || e).slice(0, 100);
@@ -377,11 +377,16 @@ async function runBrowserScript(env, code, timeout = 90000) {
   if (typeof env.BROWSER.script !== 'function') {
     return { error: 'El binding no expone script() (¿compat date < 2026-03-24?)' };
   }
-  const resp = await env.BROWSER.script(code, {
-    library: 'playwright',
-    timeout,
-    keepAlive: 120000,
-  });
+  let resp;
+  try {
+    resp = await env.BROWSER.script(code, {
+      library: 'playwright',
+      timeout,
+      keepAlive: 120000,
+    });
+  } catch (err) {
+    return { error: 'script: ' + String((err && err.message) || err).slice(0, 180) };
+  }
   const sessionId = resp.headers.get('cf-browser-session-id');
   try {
     if (!resp.ok) {
