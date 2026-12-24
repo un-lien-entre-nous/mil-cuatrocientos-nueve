@@ -18,21 +18,33 @@ real. Si no hay binding, devuelve lo que haya (comportamiento anterior).
 3. **Edit code** → borra todo → pega el contenido de `1409-proxy.js` → **Deploy**.
 4. Copia la URL: `https://1049.<tu-subdominio>.workers.dev`.
 
-### Opcional: resolver challenges (Browser Rendering)
+### Opcional: resolver challenges (Browser Run)
 
 Para sitios como The Economist (protegidos por el challenge de Cloudflare):
 
-1. En el Worker: **Settings → Bindings → + Add binding → Browser Rendering**.
+1. En el Worker: **Settings → Bindings → + Add binding → Browser Run**.
 2. Nombre del binding: **`BROWSER`** (exacto; el código lo busca así).
-3. **Deploy**.
-4. Prueba:
+3. **Compatibility date**: el código usa `env.BROWSER.quickAction('content', ...)`,
+   que exige `compatibility_date` **>= 2026-03-24**. En el editor del Worker
+   pon una fecha reciente (ej. `2026-12-24`) en la configuración, o en
+   Wrangler: `"compatibility_date": "2026-12-24"`. Sin esto `quickAction`
+   no existe y el Worker devuelve el challenge (con `X-1409-Render-Error`
+   explicándolo).
+4. **Deploy** (el binding no está activo hasta desplegar; si el editor no
+   muestra botón, usa **Save and Deploy** / el botón superior derecho).
+5. Prueba:
    ```bash
    curl -s -D - -o /dev/null \
      -H 'X-1409-Forward-Headers: {"User-Agent":"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)","Referer":"https://www.google.com/"}' \
      "https://1049.<tu-subdominio>.workers.dev/?url=https%3A%2F%2Fwww.economist.com%2F"
    ```
-   La cabecera de respuesta `X-1409-Render` dirá `browser` si hubo que
-   renderizar (o `fetch` si la petición normal bastó).
+   - `X-1409-Render: browser` → el navegador resolvió el challenge.
+   - `X-1409-Render: fetch` → no hubo challenge (o no se pudo renderizar).
+   - `X-1409-Render-Error: ...` → por qué falló el render (p. ej. compat
+     date antigua o binding ausente).
+
+Nota: el HTML que devuelve Browser Run se identifica como bot; en sitios con
+challenge de Cloudflare normalmente pasa, pero no está garantizado al 100 %.
 
 Nota: Browser Rendering tiene su propia cuota en el plan de Workers (revisa
 Workers & Pages → Plans / Usage). El Worker solo lo usa cuando detecta

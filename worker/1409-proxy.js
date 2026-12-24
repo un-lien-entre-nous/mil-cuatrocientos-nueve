@@ -32,7 +32,8 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
   'Access-Control-Allow-Headers': 'X-1409-Forward-Headers, Content-Type',
-  'Access-Control-Expose-Headers': 'X-1409-Final-Url, X-1409-Status, X-1409-Render',
+  'Access-Control-Expose-Headers':
+    'X-1409-Final-Url, X-1409-Status, X-1409-Render, X-1409-Render-Error',
   'Access-Control-Max-Age': '86400',
 };
 
@@ -137,32 +138,59 @@ async function fetchDirect(target, forward) {
   }
 }
 
-/** Resuelve un challenge de Cloudflare con un navegador headless (binding BROWSER). */
+/**
+ * Resuelve un challenge de Cloudflare con el binding Browser Run (`env.BROWSER`).
+ *
+ * Hay dos formas de usar el binding:
+ *   A) Quick Action (recomendado, sin dependencias): `env.BROWSER.quickAction('content', {...})`.
+ *      Devuelve la Response con el HTML renderizado. Requiere compatibility_date
+ *      >= 2026-03-24 en el Worker.
+ *   B) Puppeteer: `env.BROWSER` actúa como DevTools endpoint y hay que hacer
+ *      `puppeteer.launch(env.BROWSER)`. Requiere importar `@cloudflare/puppeteer`.
+ *
+ * Se intenta A primero (no necesita `nodejs_compat` ni imports); si no existe,
+ * se devuelve un error legible en `X-1409-Render-Error`.
+ */
 async function fetchWithBrowser(env, target) {
-  if (!env || !env.BROWSER) return null;
+  if (!env || !env.BROWSER) return { error: 'Sin binding BROWSER' };
+  const browser = env.BROWSER;
   try {
-    const page = await env.BROWSER.newPage();
-    try {
-      await page.goto(target.href, { waitUntil: 'networkidle0', timeout: 30000 });
-      // Dar margen a que Turnstile/challenge termine y la página real cargue.
-      await page.waitForFunction(
-        () => !/just a moment|performing security verification|checking your browser/i.test(document.title + ' ' + document.body.innerText.slice(0, 400)),
-        { timeout: 15000 },
-      ).catch(() => {});
-      const html = await page.content();
-      const finalUrl = page.url() || target.href;
+    // A) Quick Action
+    if (typeof browser.quickAction === 'function') {
+      const resp = await browser.quickAction('content', {
+        url: target.href,
+        gotoOptions: { waitUntil: 'networkidle0', timeout: 30000 },
+      });
+      if (!resp || !resp.ok) {
+        return { error: `quickAction HTTP ${resp ? resp.status : '?'}` };
+      }
+      const ct = resp.headers.get('content-type') || '';
+      const text = await resp.text();
+      // El endpoint /content devuelve JSON { success, result } o HTML directo
+      // según la versión; aceptamos ambos.
+      let html = text;
+      if (ct.includes('application/json') || text.trimStart().startsWith('{')) {
+        try {
+          const data = JSON.parse(text);
+          html = data.result ?? data.html ?? text;
+          if (typeof html !== 'string') html = JSON.stringify(html);
+        } catch {
+          /* dejar text tal cual */
+        }
+      }
+      if (!html) return { error: 'quickAction sin HTML' };
       return {
         html,
         status: 200,
         contentType: 'text/html; charset=utf-8',
-        finalUrl,
+        finalUrl: target.href,
         rendered: true,
       };
-    } finally {
-      await page.close().catch(() => {});
     }
-  } catch {
-    return null;
+    // B) El binding es un endpoint DevTools pero no tenemos puppeteer importado.
+    return { error: 'El binding no expone quickAction (¿compat date < 2026-03-24 o falta puppeteer?)' };
+  } catch (err) {
+    return { error: String((err && err.message) || err).slice(0, 200) };
   }
 }
 
@@ -180,10 +208,13 @@ async function proxy(request, env) {
   if (result.error) return json({ error: result.error }, 502);
 
   // ¿Challenge de Cloudflare? Intentar con navegador headless si está el binding.
+  let renderError = '';
   if (isChallenge(result.html, result.status)) {
     const rendered = await fetchWithBrowser(env, target);
     if (rendered && rendered.html && !isChallenge(rendered.html, rendered.status)) {
       result = rendered;
+    } else if (rendered && rendered.error) {
+      renderError = rendered.error;
     }
   }
 
@@ -192,6 +223,7 @@ async function proxy(request, env) {
   out.set('X-1409-Status', String(result.status));
   out.set('X-1409-Final-Url', result.finalUrl);
   out.set('X-1409-Render', result.rendered ? 'browser' : 'fetch');
+  if (renderError) out.set('X-1409-Render-Error', renderError);
   // El lector exige res.ok: normalizamos 3xx/4xx/5xx a 200 para que el HTML
   // (a veces con el artículo completo y solo un overlay de paywall) se procese.
   // El código real queda en X-1409-Status.
