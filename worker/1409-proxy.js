@@ -416,7 +416,7 @@ async function runBrowserScript(env, code, timeout = 90000) {
 async function probeDataDomeViaProxy(env, target, proxy) {
   const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   const code = `
-    async ({ page }) => {
+    async ({ page, browser }) => {
       const url = '${esc(target.href)}';
       const p = ${JSON.stringify(proxy)};
       const proxy = {
@@ -424,15 +424,22 @@ async function probeDataDomeViaProxy(env, target, proxy) {
         ...(p.proxyLogin ? { username: p.proxyLogin } : {}),
         ...(p.proxyPassword ? { password: p.proxyPassword } : {}),
       };
-      const ctx = await page.context().browser().newContext({ proxy });
-      const pg = await ctx.newPage();
+      let ctx;
       try {
+        ctx = await browser.newContext({ proxy });
+      } catch (e) {
+        return { error: 'newContext: ' + String(e && e.message || e) };
+      }
+      try {
+        const pg = await ctx.newPage();
         await pg.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
         await pg.waitForTimeout(7000);
         const html = await pg.content();
         return { html, ua: await pg.evaluate(() => navigator.userAgent) };
+      } catch (e) {
+        return { error: 'goto: ' + String(e && e.message || e).slice(0, 160) };
       } finally {
-        await ctx.close();
+        try { await ctx.close(); } catch (e) {}
       }
     }
   `;
@@ -453,7 +460,7 @@ async function probeDataDomeViaProxy(env, target, proxy) {
 async function fetchViaProxyBrowser(env, target, proxy, userAgent) {
   const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   const code = `
-    async ({ page }) => {
+    async ({ page, browser }) => {
       const url = '${esc(target.href)}';
       const p = ${JSON.stringify(proxy)};
       const proxy = {
@@ -461,14 +468,14 @@ async function fetchViaProxyBrowser(env, target, proxy, userAgent) {
         ...(p.proxyLogin ? { username: p.proxyLogin } : {}),
         ...(p.proxyPassword ? { password: p.proxyPassword } : {}),
       };
-      const ctx = await page.context().browser().newContext({ proxy });
-      const pg = await ctx.newPage();
+      const ctx = await browser.newContext({ proxy });
       try {
+        const pg = await ctx.newPage();
         try { await pg.setUserAgent('${esc(userAgent || '')}'); } catch (e) {}
         await pg.goto(url, { waitUntil: 'networkidle0', timeout: 45000 });
         return { html: await pg.content(), url: pg.url() };
       } finally {
-        await ctx.close();
+        try { await ctx.close(); } catch (e) {}
       }
     }
   `;
