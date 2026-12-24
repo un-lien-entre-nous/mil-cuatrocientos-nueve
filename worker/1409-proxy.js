@@ -1,6 +1,6 @@
 /**
  * 1409-proxy.js — Cloudflare Worker: proxy CORS con reenvío de cabeceras y
- * resolución opcional de challenges de Cloudflare (Browser Rendering).
+ * resolución opcional de challenges (Cloudflare + DataDome con 2Captcha).
  *
  * Flujo:
  *   1. GET /?url=https%3A%2F%2F... (o /?url={url}).
@@ -9,20 +9,30 @@
  *      X-Forwarded-For, headers_custom...).
  *   3. Si el HTML recibido es un challenge de Cloudflare ("Just a moment...",
  *      "Performing security verification", "cf-browser-verification"...) y
- *      existe el binding `BROWSER` (Browser Rendering), repite la carga con
- *      un navegador headless que resuelve el challenge y devuelve el HTML.
- *   4. Responde con CORS abierto (`Access-Control-Allow-Origin: *`).
+ *      existe el binding `BROWSER` (Browser Run), repite la carga con un
+ *      navegador headless (Quick Action `content`).
+ *   4. Si el HTML recibido es un CAPTCHA de DataDome (`captcha-delivery.com`)
+ *      y el secret `CAPTCHA_KEY` (API key de 2Captcha) está configurado,
+ *      resuelve el captcha con 2Captcha (método `datadome`) y recarga la
+ *      página con la cookie `datadome` resultante en un navegador headless
+ *      (`env.BROWSER.script(...)`, Playwright) para obtener el artículo.
+ *   5. Responde con CORS abierto (`Access-Control-Allow-Origin: *`).
  *
  * Despliegue (una sola vez, ~2 min, plan gratuito):
  *   1. https://dash.cloudflare.com → Workers & Pages → Create Worker.
  *   2. Pega este archivo como código y Deploy.
  *   3. (Opcional, para sitios con challenge) Settings → Bindings → Add
- *      binding → Browser Rendering → nombre `BROWSER` → Deploy.
- *   4. En el lector: Opciones → Proxy CORS → pega
+ *      binding → Browser Run → nombre `BROWSER` → Deploy. Pon
+ *      compatibility_date >= 2026-03-24 (usa quickAction/script).
+ *   4. (Opcional, para DataDome) Settings → Variables and Secrets → Add
+ *      variable → tipo Secret → nombre `CAPTCHA_KEY` → pega tu API key de
+ *      2Captcha → Deploy.
+ *   5. En el lector: Opciones → Proxy CORS → pega
  *      https://<nombre>.<tu-subdominio>.workers.dev/?url={url} → Guardar.
  *
  * Nota: el plan gratuito de Workers permite 100 000 peticiones/día; Browser
- * Rendering tiene cuota propia. La URL es pública: no la uses para secretos.
+ * Run y 2Captcha tienen cuota/precio propios. La URL es pública: no la uses
+ * para secretos.
  */
 
 const UA_DESKTOP =
@@ -33,7 +43,7 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
   'Access-Control-Allow-Headers': 'X-1409-Forward-Headers, Content-Type',
   'Access-Control-Expose-Headers':
-    'X-1409-Final-Url, X-1409-Status, X-1409-Render, X-1409-Render-Error',
+    'X-1409-Final-Url, X-1409-Status, X-1409-Render, X-1409-Render-Error, X-1409-Captcha',
   'Access-Control-Max-Age': '86400',
 };
 
@@ -49,9 +59,12 @@ const ALLOWED_FORWARD = new Set([
   'x-requested-with',
 ]);
 
-/** Señales de que el HTML es una página de challenge (no el artículo). */
+/** Señales de que el HTML es una página de challenge de Cloudflare (no el artículo). */
 const CHALLENGE_RE =
   /just a moment|performing security verification|cf-browser-verification|challenge-platform|cf_chl_|checking your browser|verify you are human|enable javascript and cookies/i;
+
+/** Señales de que el HTML es el CAPTCHA de DataDome (no el artículo). */
+const DATADOME_RE = /captcha-delivery\.com|geo\.captcha-delivery\.com|dd\.captcha-delivery/i;
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -103,6 +116,47 @@ function isChallenge(html, status) {
   return CHALLENGE_RE.test(html.slice(0, 8000));
 }
 
+function isDataDome(html) {
+  return typeof html === 'string' && DATADOME_RE.test(html.slice(0, 20000));
+}
+
+/** Extrae el `src` del iframe del captcha de DataDome (y si es t=fe o t=bv). */
+function extractDataDomeCaptchaUrl(html) {
+  if (!html) return null;
+  // 1) iframe src="https://geo.captcha-delivery.com/captcha/?..."
+  const iframe = html.match(
+    /<iframe[^>]+src=["']([^"']*captcha-delivery\.com\/captcha\/[^"']+)["']/i,
+  );
+  if (iframe) {
+    const raw = iframe[1].replace(/&amp;/g, '&');
+    return new URL(raw, 'https://geo.captcha-delivery.com/').href;
+  }
+  // 2) dd = { ... 'host': 'geo.captcha-delivery.com', ... }
+  const dd = html.match(/var\s+dd\s*=\s*(\{[\s\S]*?\})\s*;/);
+  if (dd) {
+    try {
+      const obj = JSON.parse(dd[1].replace(/'/g, '"'));
+      if (obj && obj.cid && obj.host) {
+        const q = new URLSearchParams();
+        q.set('initialCid', obj.cid);
+        if (obj.hsh) q.set('hash', obj.hsh);
+        if (obj.cookie) q.set('cid', obj.cookie);
+        if (obj.t) q.set('t', obj.t);
+        if (obj.s) q.set('s', obj.s);
+        if (obj.e) q.set('e', obj.e);
+        if (obj.dm) q.set('dm', obj.dm);
+        if (obj.referer) q.set('referer', obj.referer);
+        return `https://${obj.host}/captcha/?${q.toString()}`;
+      }
+    } catch {
+      /* seguir con búsqueda simple */
+    }
+  }
+  // 3) cualquier URL de captcha suelta en el HTML
+  const loose = html.match(/https?:\/\/[^"'\s<>]*captcha-delivery\.com\/captcha\/[^"'\s<>]+/i);
+  return loose ? loose[0].replace(/&amp;/g, '&') : null;
+}
+
 function buildUpstreamHeaders(forward) {
   const headers = new Headers();
   headers.set('User-Agent', forward['User-Agent'] || forward['user-agent'] || UA_DESKTOP);
@@ -138,45 +192,45 @@ async function fetchDirect(target, forward) {
   }
 }
 
+/** Acepta respuestas de quickAction/script que pueden venir como JSON o como HTML/texto. */
+async function readActionResponse(resp) {
+  const ct = resp.headers.get('content-type') || '';
+  const text = await resp.text();
+  if (ct.includes('application/json') || text.trimStart().startsWith('{')) {
+    try {
+      const data = JSON.parse(text);
+      return { json: data, text };
+    } catch {
+      return { text };
+    }
+  }
+  return { text };
+}
+
 /**
  * Resuelve un challenge de Cloudflare con el binding Browser Run (`env.BROWSER`).
- *
- * Hay dos formas de usar el binding:
- *   A) Quick Action (recomendado, sin dependencias): `env.BROWSER.quickAction('content', {...})`.
- *      Devuelve la Response con el HTML renderizado. Requiere compatibility_date
- *      >= 2026-03-24 en el Worker.
- *   B) Puppeteer: `env.BROWSER` actúa como DevTools endpoint y hay que hacer
- *      `puppeteer.launch(env.BROWSER)`. Requiere importar `@cloudflare/puppeteer`.
- *
- * Se intenta A primero (no necesita `nodejs_compat` ni imports); si no existe,
- * se devuelve un error legible en `X-1409-Render-Error`.
+ * Usa Quick Action `content` (`env.BROWSER.quickAction('content', ...)`), que
+ * devuelve el HTML ya renderizado. Requiere compatibility_date >= 2026-03-24.
  */
-async function fetchWithBrowser(env, target) {
+async function fetchWithBrowser(env, target, userAgent) {
   if (!env || !env.BROWSER) return { error: 'Sin binding BROWSER' };
   const browser = env.BROWSER;
   try {
-    // A) Quick Action
     if (typeof browser.quickAction === 'function') {
-      const resp = await browser.quickAction('content', {
+      const payload = {
         url: target.href,
         gotoOptions: { waitUntil: 'networkidle0', timeout: 30000 },
-      });
+      };
+      if (userAgent) payload.userAgent = userAgent;
+      const resp = await browser.quickAction('content', payload);
       if (!resp || !resp.ok) {
         return { error: `quickAction HTTP ${resp ? resp.status : '?'}` };
       }
-      const ct = resp.headers.get('content-type') || '';
-      const text = await resp.text();
-      // El endpoint /content devuelve JSON { success, result } o HTML directo
-      // según la versión; aceptamos ambos.
+      const { json: data, text } = await readActionResponse(resp);
       let html = text;
-      if (ct.includes('application/json') || text.trimStart().startsWith('{')) {
-        try {
-          const data = JSON.parse(text);
-          html = data.result ?? data.html ?? text;
-          if (typeof html !== 'string') html = JSON.stringify(html);
-        } catch {
-          /* dejar text tal cual */
-        }
+      if (data) {
+        html = data.result ?? data.html ?? text;
+        if (typeof html !== 'string') html = JSON.stringify(html);
       }
       if (!html) return { error: 'quickAction sin HTML' };
       return {
@@ -187,12 +241,121 @@ async function fetchWithBrowser(env, target) {
         rendered: true,
       };
     }
-    // B) El binding es un endpoint DevTools pero no tenemos puppeteer importado.
-    return { error: 'El binding no expone quickAction (¿compat date < 2026-03-24 o falta puppeteer?)' };
+    return {
+      error: 'El binding no expone quickAction (¿compat date < 2026-03-24?)',
+    };
   } catch (err) {
     return { error: String((err && err.message) || err).slice(0, 200) };
   }
 }
+
+// ---------------------------------------------------------------------------
+// 2Captcha (DataDome)
+// ---------------------------------------------------------------------------
+
+async function solveDataDomeWith2Captcha({ captchaUrl, pageUrl, userAgent, apiKey }) {
+  const inBody = new URLSearchParams({
+    key: apiKey,
+    method: 'datadome',
+    captcha_url: captchaUrl,
+    pageurl: pageUrl,
+    userAgent,
+    json: '1',
+  });
+  const inResp = await fetch('https://2captcha.com/in.php', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: inBody.toString(),
+  });
+  const inData = await inResp.json().catch(() => null);
+  if (!inData || inData.status !== 1) {
+    const msg = (inData && inData.request) || `HTTP ${inResp.status}`;
+    throw new Error(`2captcha in.php: ${msg}`);
+  }
+  const id = String(inData.request);
+
+  // Polling: DataDome tarda ~10-60 s en resolverse.
+  for (let i = 0; i < 36; i++) {
+    await new Promise((r) => setTimeout(r, 5000));
+    const resResp = await fetch(
+      `https://2captcha.com/res.php?key=${encodeURIComponent(apiKey)}&action=get&id=${encodeURIComponent(id)}&json=1`,
+    );
+    const resData = await resResp.json().catch(() => null);
+    if (resData && resData.status === 1) {
+      // "datadome=...; Max-Age=...; Domain=.example.com; Path=/; Secure; SameSite=Lax"
+      const raw = String(resData.request || '');
+      const m = raw.match(/datadome=([^;]+)/);
+      if (!m) throw new Error('2captcha: respuesta sin cookie datadome');
+      return m[1];
+    }
+    if (resData && resData.request && resData.request !== 'CAPCHA_NOT_READY') {
+      // ERROR_CAPTCHA_UNSOLVABLE, ERROR_ZERO_BALANCE, etc.
+      if (String(resData.request).startsWith('ERROR_')) {
+        throw new Error(`2captcha res.php: ${resData.request}`);
+      }
+    }
+  }
+  throw new Error('2captcha: timeout esperando la solución');
+}
+
+/**
+ * Carga la página en un navegador Browser Run con la cookie `datadome`
+ * inyectada y devuelve el HTML renderizado. Usa `env.BROWSER.script(...)`
+ * con la librería Playwright (no necesita imports).
+ */
+async function fetchWithDataDomeCookie(env, target, cookieValue, userAgent) {
+  if (!env || !env.BROWSER) return { error: 'Sin binding BROWSER' };
+  if (typeof env.BROWSER.script !== 'function') {
+    return { error: 'El binding no expone script() (¿compat date < 2026-03-24?)' };
+  }
+  const host = target.hostname.replace(/^www\./, '');
+  // Comillas simples escapadas para incrustar en el código JS del script.
+  const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const code = `
+    async ({ page, context }) => {
+      const url = '${esc(target.href)}';
+      const cookie = '${esc(cookieValue)}';
+      const ua = '${esc(userAgent)}';
+      await context.addCookies([{
+        name: 'datadome', value: cookie, url: 'https://' + new URL(url).hostname + '/',
+        path: '/', secure: true, httpOnly: false, sameSite: 'Lax',
+      }]);
+      try { await page.setUserAgent(ua); } catch (e) {}
+      await page.goto(url, { waitUntil: 'networkidle0', timeout: 45000 });
+      const html = await page.content();
+      return { html, url: page.url() };
+    }
+  `;
+  const resp = await env.BROWSER.script(code, { library: 'playwright', timeout: 90000, keepAlive: 120000 });
+  const sessionId = resp.headers.get('cf-browser-session-id');
+  try {
+    if (!resp.ok) {
+      return { error: `browser script HTTP ${resp.status}` };
+    }
+    const { json: data, text } = await readActionResponse(resp);
+    let html = text;
+    let finalUrl = target.href;
+    if (data) {
+      const r = data.result ?? data;
+      if (r && typeof r === 'object' && typeof r.html === 'string') {
+        html = r.html;
+        finalUrl = r.url || finalUrl;
+      } else if (typeof r === 'string') {
+        html = r;
+      }
+    }
+    if (!html) return { error: 'browser script sin HTML' };
+    return { html, status: 200, contentType: 'text/html; charset=utf-8', finalUrl, rendered: true };
+  } catch (err) {
+    return { error: String((err && err.message) || err).slice(0, 200) };
+  } finally {
+    if (sessionId && typeof env.BROWSER.closeSession === 'function') {
+      await env.BROWSER.closeSession(sessionId).catch(() => {});
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 
 async function proxy(request, env) {
   const target = targetFromRequest(request);
@@ -204,17 +367,56 @@ async function proxy(request, env) {
   }
 
   const forward = parseForwardHeaders(request);
+  const userAgent = forward['User-Agent'] || forward['user-agent'] || UA_DESKTOP;
   let result = await fetchDirect(target, forward);
   if (result.error) return json({ error: result.error }, 502);
 
-  // ¿Challenge de Cloudflare? Intentar con navegador headless si está el binding.
   let renderError = '';
+  let captchaInfo = '';
+
+  // 1) ¿Challenge de Cloudflare? Intentar con navegador headless si está el binding.
   if (isChallenge(result.html, result.status)) {
-    const rendered = await fetchWithBrowser(env, target);
+    const rendered = await fetchWithBrowser(env, target, userAgent);
     if (rendered && rendered.html && !isChallenge(rendered.html, rendered.status)) {
       result = rendered;
     } else if (rendered && rendered.error) {
       renderError = rendered.error;
+    }
+  }
+
+  // 2) ¿DataDome? Resolver con 2Captcha (si hay CAPTCHA_KEY) y recargar con la cookie.
+  if (isDataDome(result.html)) {
+    const captchaUrl = extractDataDomeCaptchaUrl(result.html);
+    if (!captchaUrl) {
+      captchaInfo = 'sin URL de captcha DataDome';
+    } else if (!env || !env.CAPTCHA_KEY) {
+      captchaInfo = 'DataDome detectado; falta el secret CAPTCHA_KEY (2Captcha)';
+    } else {
+      // Nota: si t=bv, DataDome considera la IP bloqueada; 2Captcha exige t=fe
+      // y una IP que no esté en blacklist, así que puede fallar (ERROR_CAPTCHA_UNSOLVABLE).
+      const tBv = /[?&]t=bv(&|$)/.test(captchaUrl);
+      if (tBv) captchaInfo = 'DataDome t=bv (IP marcada); probando 2captcha...';
+      try {
+        const ddCookie = await solveDataDomeWith2Captcha({
+          captchaUrl,
+          pageUrl: target.href,
+          userAgent,
+          apiKey: env.CAPTCHA_KEY,
+        });
+        captchaInfo = '2captcha resuelto';
+        const loaded = await fetchWithDataDomeCookie(env, target, ddCookie, userAgent);
+        if (loaded && loaded.html && !isDataDome(loaded.html)) {
+          result = loaded;
+          captchaInfo = 'datadome resuelto';
+        } else if (loaded && loaded.error) {
+          renderError = loaded.error;
+          captchaInfo = 'datadome resuelto; recarga falló';
+        } else {
+          captchaInfo = 'datadome resuelto pero la página sigue mostrando el captcha';
+        }
+      } catch (err) {
+        captchaInfo = `2captcha: ${String((err && err.message) || err).slice(0, 160)}`;
+      }
     }
   }
 
@@ -224,6 +426,7 @@ async function proxy(request, env) {
   out.set('X-1409-Final-Url', result.finalUrl);
   out.set('X-1409-Render', result.rendered ? 'browser' : 'fetch');
   if (renderError) out.set('X-1409-Render-Error', renderError);
+  if (captchaInfo) out.set('X-1409-Captcha', captchaInfo);
   // El lector exige res.ok: normalizamos 3xx/4xx/5xx a 200 para que el HTML
   // (a veces con el artículo completo y solo un overlay de paywall) se procese.
   // El código real queda en X-1409-Status.

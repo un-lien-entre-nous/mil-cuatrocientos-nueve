@@ -7,9 +7,15 @@ con CORS abierto.
 
 Además, si el HTML recibido es un **challenge de Cloudflare** ("Just a
 moment...", "Performing security verification", `cf-browser-verification`...)
-y el Worker tiene el binding **Browser Rendering** (`env.BROWSER`), repite la
-carga con un navegador headless que resuelve el challenge y devuelve el HTML
-real. Si no hay binding, devuelve lo que haya (comportamiento anterior).
+y el Worker tiene el binding **Browser Run** (`env.BROWSER`), repite la carga
+con un navegador headless (Quick Action `content`) que resuelve el challenge y
+devuelve el HTML real. Si no hay binding, devuelve lo que haya.
+
+Y si el HTML es el **CAPTCHA de DataDome** (The Economist: iframe de
+`geo.captcha-delivery.com`), y el Worker tiene el secret **`CAPTCHA_KEY`**
+(API key de 2Captcha) + el binding `BROWSER`, resuelve el captcha con 2Captcha
+(`method=datadome`), inyecta la cookie `datadome` resultante en un navegador
+Browser Run (`env.BROWSER.script(...)`, Playwright) y devuelve el artículo.
 
 ## Desplegar (una vez, ~2 minutos, gratis)
 
@@ -46,9 +52,41 @@ Para sitios como The Economist (protegidos por el challenge de Cloudflare):
 Nota: el HTML que devuelve Browser Run se identifica como bot; en sitios con
 challenge de Cloudflare normalmente pasa, pero no está garantizado al 100 %.
 
-Nota: Browser Rendering tiene su propia cuota en el plan de Workers (revisa
+Nota: Browser Run tiene su propia cuota en el plan de Workers (revisa
 Workers & Pages → Plans / Usage). El Worker solo lo usa cuando detecta
 challenge, así que el consumo es mínimo.
+
+### Opcional: DataDome con 2Captcha (The Economist)
+
+The Economist usa **DataDome** (CAPTCHA `captcha-delivery.com`) después del
+challenge de Cloudflare. Con una API key de 2Captcha:
+
+1. En el Worker: **Settings → Variables and Secrets → + Add** → tipo
+   **Secret** → nombre **`CAPTCHA_KEY`** → pega tu API key de 2Captcha →
+   **Deploy**.
+2. El binding `BROWSER` ya debe estar configurado (paso anterior).
+3. Prueba:
+   ```bash
+   curl -s -D - -o /dev/null \
+     "https://1049.<tu-subdominio>.workers.dev/?url=https%3A%2F%2Fwww.economist.com%2F"
+   ```
+   Cabeceras relevantes:
+   - `X-1409-Render: browser` → se usó el navegador.
+   - `X-1409-Captcha: datadome resuelto` → 2Captcha resolvió y la página
+     recargó con la cookie.
+   - `X-1409-Captcha: 2captcha: ERROR_...` → p. ej. `ERROR_CAPTCHA_UNSOLVABLE`
+     (DataDome rechazó la IP; ver nota abajo).
+
+**Nota importante sobre la IP:** el método `datadome` de 2Captcha **exige una
+IP de confianza** (la suya) para resolver el captcha y que la cookie `datadome`
+valga para tu navegador. Cloudflare Browser Run sale por IPs de datacenter
+compartidas, que DataDome suele tener marcadas (`t=bv` en la URL del captcha).
+Si ves `t=bv` o `ERROR_CAPTCHA_UNSOLVABLE`, la cookie resuelta no servirá:
+hará falta que el navegador salga por una **IP residencial** (proxy
+residencial configurado en el Worker/sesión), o usar un servicio de scraping
+con proxy residencial incluido (ScrapingBee/ZenRows). El Worker admite un
+`X-1409-Forward-Headers` con `User-Agent`/`Referer`, pero **no** configura
+proxy de red todavía.
 
 ## Configurar en el lector
 
@@ -68,7 +106,11 @@ https://1049.<tu-subdominio>.workers.dev/?url={url}
 - Las cabeceras permitidas al reenviar están en `ALLOWED_FORWARD` (sin cookies
   ni `Authorization`).
 - No garantiza el bypass en todos los sitios: algunos usan además cookies/JS
-  (DataDome, etc.) que un cliente estático no replica. Con Browser Rendering
-  mejora bastante (challenges de Cloudflare), pero no es magia.
+  (DataDome, etc.) que un cliente estático no replica. Con Browser Run mejora
+  bastante (challenges de Cloudflare) y con 2Captcha los DataDome con IP no
+  marcada, pero no es magia.
+- 2Captcha cuesta ~1 $ / 1000 captchas; Browser Run tiene cuota mensual
+  gratuita. El Worker solo llama a cada uno cuando el HTML es un challenge o
+  un captcha.
 - Si algún día cambias de proveedor, sirve cualquier proxy que acepte
   `?url=` y reenvíe las cabeceras de `X-1409-Forward-Headers`.
