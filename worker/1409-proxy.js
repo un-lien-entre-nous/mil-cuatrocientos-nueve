@@ -12,10 +12,12 @@
  *      existe el binding `BROWSER` (Browser Run), repite la carga con un
  *      navegador headless (Quick Action `content`).
  *   4. Si el HTML recibido es un CAPTCHA de DataDome (`captcha-delivery.com`)
- *      y el secret `CAPTCHA_KEY` (API key de 2Captcha) está configurado,
- *      resuelve el captcha con 2Captcha (método `datadome`) y recarga la
- *      página con la cookie `datadome` resultante en un navegador headless
- *      (`env.BROWSER.script(...)`, Playwright) para obtener el artículo.
+ *      y los secrets `CAPTCHA_KEY` (API key de 2Captcha) y `CAPTCHA_PROXY`
+ *      (proxy para 2Captcha, p. ej. `http://user:pass@host:port`) están
+ *      configurados, resuelve el captcha con 2Captcha (API v2,
+ *      `DataDomeSliderTask`) y recarga la página con la cookie `datadome`
+ *      resultante en un navegador headless (`env.BROWSER.script(...)`,
+ *      Playwright) para obtener el artículo.
  *   5. Responde con CORS abierto (`Access-Control-Allow-Origin: *`).
  *
  * Despliegue (una sola vez, ~2 min, plan gratuito):
@@ -26,7 +28,9 @@
  *      compatibility_date >= 2026-03-24 (usa quickAction/script).
  *   4. (Opcional, para DataDome) Settings → Variables and Secrets → Add
  *      variable → tipo Secret → nombre `CAPTCHA_KEY` → pega tu API key de
- *      2Captcha → Deploy.
+ *      2Captcha. Añade también el secret `CAPTCHA_PROXY` con un proxy
+ *      (`http://user:pass@host:port` o `socks5://...`), que 2Captcha exige
+ *      para `DataDomeSliderTask` → Deploy.
  *   5. En el lector: Opciones → Proxy CORS → pega
  *      https://<nombre>.<tu-subdominio>.workers.dev/?url={url} → Guardar.
  *
@@ -253,47 +257,84 @@ async function fetchWithBrowser(env, target, userAgent) {
 // 2Captcha (DataDome)
 // ---------------------------------------------------------------------------
 
-async function solveDataDomeWith2Captcha({ captchaUrl, pageUrl, userAgent, apiKey }) {
-  const inBody = new URLSearchParams({
-    key: apiKey,
-    method: 'datadome',
-    captcha_url: captchaUrl,
-    pageurl: pageUrl,
-    userAgent,
-    json: '1',
-  });
-  const inResp = await fetch('https://2captcha.com/in.php', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: inBody.toString(),
-  });
-  const inData = await inResp.json().catch(() => null);
-  if (!inData || inData.status !== 1) {
-    const msg = (inData && inData.request) || `HTTP ${inResp.status}`;
-    throw new Error(`2captcha in.php: ${msg}`);
+/**
+ * Resuelve el CAPTCHA de DataDome con 2Captcha usando la **API v2** (JSON),
+ * que es la que soporta DataDome (`DataDomeSliderTask`, con proxy obligatorio).
+ * Devuelve el valor de la cookie `datadome` o lanza un Error con el código de
+ * 2Captcha (p. ej. ERROR_CAPTCHA_UNSOLVABLE).
+ *
+ * Nota: `DataDomeSliderTask` exige un proxy (`proxyType`, `proxyAddress`,
+ * `proxyPort`). Aquí se toma del secret `CAPTCHA_PROXY` con el formato
+ * `http://user:pass@host:port` (o `socks5://...`). Si no existe, se usa un
+ * placeholder para que 2Captcha devuelva un error claro en vez de
+ * ERROR_BAD_PARAMETERS.
+ */
+function parseProxyUrl(raw) {
+  if (!raw) return null;
+  let s = String(raw).trim();
+  if (!/^[a-z0-9]+:\/\//i.test(s)) s = 'http://' + s;
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    return null;
   }
-  const id = String(inData.request);
+  const type = (u.protocol || '').replace(':', '').toLowerCase();
+  const proxyType = type === 'socks5' ? 'socks5' : type === 'socks4' ? 'socks4' : 'http';
+  const proxyAddress = u.hostname;
+  const proxyPort = Number(u.port || (proxyType === 'http' ? 80 : 1080));
+  if (!proxyAddress || !proxyPort) return null;
+  const out = { proxyType, proxyAddress, proxyPort };
+  if (u.username) out.proxyLogin = decodeURIComponent(u.username);
+  if (u.password) out.proxyPassword = decodeURIComponent(u.password);
+  return out;
+}
+
+async function solveDataDomeWith2Captcha({ captchaUrl, pageUrl, userAgent, apiKey, proxy }) {
+  const task = {
+    type: 'DataDomeSliderTask',
+    websiteURL: pageUrl,
+    captchaUrl,
+    userAgent,
+    ...(proxy || { proxyType: 'http', proxyAddress: '0.0.0.0', proxyPort: 80 }),
+  };
+  const createResp = await fetch('https://api.2captcha.com/createTask', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientKey: apiKey, task }),
+  });
+  const createData = await createResp.json().catch(() => null);
+  if (!createData || createData.errorId !== 0 || !createData.taskId) {
+    const msg =
+      (createData && (createData.errorCode || createData.errorDescription)) ||
+      `HTTP ${createResp.status}`;
+    throw new Error(`2captcha createTask: ${msg}`);
+  }
+  const taskId = createData.taskId;
 
   // Polling: DataDome tarda ~10-60 s en resolverse.
   for (let i = 0; i < 36; i++) {
     await new Promise((r) => setTimeout(r, 5000));
-    const resResp = await fetch(
-      `https://2captcha.com/res.php?key=${encodeURIComponent(apiKey)}&action=get&id=${encodeURIComponent(id)}&json=1`,
-    );
+    const resResp = await fetch('https://api.2captcha.com/getTaskResult', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientKey: apiKey, taskId }),
+    });
     const resData = await resResp.json().catch(() => null);
-    if (resData && resData.status === 1) {
-      // "datadome=...; Max-Age=...; Domain=.example.com; Path=/; Secure; SameSite=Lax"
-      const raw = String(resData.request || '');
+    if (!resData) continue;
+    if (resData.errorId && resData.errorId !== 0) {
+      throw new Error(
+        `2captcha getTaskResult: ${resData.errorCode || resData.errorDescription || 'error'}`,
+      );
+    }
+    if (resData.status === 'ready') {
+      // solution.cookie: "datadome=...; Max-Age=...; Domain=...; Path=/; ..."
+      const raw = String((resData.solution && resData.solution.cookie) || '');
       const m = raw.match(/datadome=([^;]+)/);
       if (!m) throw new Error('2captcha: respuesta sin cookie datadome');
       return m[1];
     }
-    if (resData && resData.request && resData.request !== 'CAPCHA_NOT_READY') {
-      // ERROR_CAPTCHA_UNSOLVABLE, ERROR_ZERO_BALANCE, etc.
-      if (String(resData.request).startsWith('ERROR_')) {
-        throw new Error(`2captcha res.php: ${resData.request}`);
-      }
-    }
+    // status === 'processing' → seguir esperando
   }
   throw new Error('2captcha: timeout esperando la solución');
 }
@@ -391,6 +432,8 @@ async function proxy(request, env) {
       captchaInfo = 'sin URL de captcha DataDome';
     } else if (!env || !env.CAPTCHA_KEY) {
       captchaInfo = 'DataDome detectado; falta el secret CAPTCHA_KEY (2Captcha)';
+    } else if (!env.CAPTCHA_PROXY) {
+      captchaInfo = 'DataDome detectado; falta el secret CAPTCHA_PROXY (proxy para 2Captcha)';
     } else {
       // Nota: si t=bv, DataDome considera la IP bloqueada; 2Captcha exige t=fe
       // y una IP que no esté en blacklist, así que puede fallar (ERROR_CAPTCHA_UNSOLVABLE).
@@ -402,6 +445,7 @@ async function proxy(request, env) {
           pageUrl: target.href,
           userAgent,
           apiKey: env.CAPTCHA_KEY,
+          proxy: parseProxyUrl(env.CAPTCHA_PROXY),
         });
         captchaInfo = '2captcha resuelto';
         const loaded = await fetchWithDataDomeCookie(env, target, ddCookie, userAgent);

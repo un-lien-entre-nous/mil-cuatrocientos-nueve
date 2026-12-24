@@ -62,10 +62,15 @@ The Economist usa **DataDome** (CAPTCHA `captcha-delivery.com`) después del
 challenge de Cloudflare. Con una API key de 2Captcha:
 
 1. En el Worker: **Settings → Variables and Secrets → + Add** → tipo
-   **Secret** → nombre **`CAPTCHA_KEY`** → pega tu API key de 2Captcha →
-   **Deploy**.
-2. El binding `BROWSER` ya debe estar configurado (paso anterior).
-3. Prueba:
+   **Secret** → nombre **`CAPTCHA_KEY`** → pega tu API key de 2Captcha.
+2. Añade otro Secret **`CAPTCHA_PROXY`** con un proxy en formato
+   `http://user:pass@host:port` (o `socks5://...`). El método
+   `DataDomeSliderTask` de 2Captcha **exige** un proxy. Sirve un proxy
+   residencial (o móvil) que no esté bloqueado por DataDome; el gratuito de
+   tu proveedor de proxies suele valer para probar.
+3. **Deploy**.
+4. El binding `BROWSER` ya debe estar configurado (paso anterior).
+5. Prueba:
    ```bash
    curl -s -D - -o /dev/null \
      "https://1049.<tu-subdominio>.workers.dev/?url=https%3A%2F%2Fwww.economist.com%2F"
@@ -77,16 +82,22 @@ challenge de Cloudflare. Con una API key de 2Captcha:
    - `X-1409-Captcha: 2captcha: ERROR_...` → p. ej. `ERROR_CAPTCHA_UNSOLVABLE`
      (DataDome rechazó la IP; ver nota abajo).
 
-**Nota importante sobre la IP:** el método `datadome` de 2Captcha **exige una
-IP de confianza** (la suya) para resolver el captcha y que la cookie `datadome`
-valga para tu navegador. Cloudflare Browser Run sale por IPs de datacenter
-compartidas, que DataDome suele tener marcadas (`t=bv` en la URL del captcha).
-Si ves `t=bv` o `ERROR_CAPTCHA_UNSOLVABLE`, la cookie resuelta no servirá:
-hará falta que el navegador salga por una **IP residencial** (proxy
-residencial configurado en el Worker/sesión), o usar un servicio de scraping
-con proxy residencial incluido (ScrapingBee/ZenRows). El Worker admite un
-`X-1409-Forward-Headers` con `User-Agent`/`Referer`, pero **no** configura
-proxy de red todavía.
+**Notas sobre 2Captcha y la IP:**
+- El Worker usa la **API v2** de 2Captcha (`api.2captcha.com/createTask` con
+  `type: "DataDomeSliderTask"`), que es la que soporta DataDome; la v1
+  (`in.php?method=datadome`) devuelve `ERROR_BAD_PARAMETERS`.
+- `DataDomeSliderTask` **exige** proxy (`proxyType/proxyAddress/proxyPort`):
+  por eso el secret `CAPTCHA_PROXY`. La cookie `datadome` que devuelve
+  2Captcha está atada a la IP de ese proxy, así que **el navegador que recarga
+  la página debería salir por la misma IP**; hoy el Worker carga la página en
+  Browser Run (IP de datacenter de Cloudflare) con la cookie puesta. Si la
+  cookie no vale desde esa IP, DataDome volverá a mostrar el captcha.
+- Si la URL del captcha trae `t=bv`, DataDome considera la IP (de Browser
+  Run) marcada; 2Captcha pide `t=fe`. En ese caso puede responder
+  `ERROR_CAPTCHA_UNSOLVABLE`.
+- Para máxima fiabilidad haría falta que el navegador también salga por el
+  proxy (`proxy` en Playwright), no solo 2Captcha. El Worker aún no lo hace;
+  si ves que la cookie no basta, es el siguiente paso.
 
 ## Configurar en el lector
 
