@@ -305,10 +305,14 @@ async function solveDataDomeWith2Captcha({ captchaUrl, pageUrl, userAgent, apiKe
   });
   const createData = await createResp.json().catch(() => null);
   if (!createData || createData.errorId !== 0 || !createData.taskId) {
+    const code = createData && createData.errorCode;
     const msg =
-      (createData && (createData.errorCode || createData.errorDescription)) ||
-      `HTTP ${createResp.status}`;
-    throw new Error(`2captcha createTask: ${msg}`);
+      (code ? `${code}${createData.errorDescription ? ' (' + createData.errorDescription + ')' : ''}` : '') ||
+      (createData && createData.errorDescription) ||
+      `HTTP ${createResp.status} ${JSON.stringify(createData || {}).slice(0, 120)}`;
+    // Diagnóstico: incluir el task enviado (sin la API key) para ver qué parámetro falla.
+    const dbg = JSON.stringify({ ...task, captchaUrl: (task.captchaUrl || '').slice(0, 140) });
+    throw new Error(`2captcha createTask: ${msg} | task=${dbg}`);
   }
   const taskId = createData.taskId;
 
