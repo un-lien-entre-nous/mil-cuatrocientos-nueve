@@ -1,26 +1,28 @@
 /**
- * 1409-proxy.js — Cloudflare Worker: proxy CORS con reenvío de cabeceras
- * para Mil cuatrocientos nueve (lector web 100 % cliente).
+ * 1409-proxy.js — Cloudflare Worker: proxy CORS con reenvío de cabeceras y
+ * resolución opcional de challenges de Cloudflare (Browser Rendering).
  *
- * Qué hace:
- *   1. Recibe GET /?url=https%3A%2F%2F... (o /?url={url}).
- *   2. Reenvía la petición al destino con las cabeceras del perfil BPC que el
- *      lector envía en `X-1409-Forward-Headers` (JSON: User-Agent, Referer,
- *      X-Forwarded-For, headers_custom...). Sin esa cabecera, usa cabeceras
- *      normales de navegador.
- *   3. Devuelve el HTML con `Access-Control-Allow-Origin: *` para que el
- *      lector pueda leerlo desde GitHub Pages.
+ * Flujo:
+ *   1. GET /?url=https%3A%2F%2F... (o /?url={url}).
+ *   2. Reenvía la petición con las cabeceras del perfil BPC que el lector
+ *      envía en `X-1409-Forward-Headers` (JSON: User-Agent, Referer,
+ *      X-Forwarded-For, headers_custom...).
+ *   3. Si el HTML recibido es un challenge de Cloudflare ("Just a moment...",
+ *      "Performing security verification", "cf-browser-verification"...) y
+ *      existe el binding `BROWSER` (Browser Rendering), repite la carga con
+ *      un navegador headless que resuelve el challenge y devuelve el HTML.
+ *   4. Responde con CORS abierto (`Access-Control-Allow-Origin: *`).
  *
  * Despliegue (una sola vez, ~2 min, plan gratuito):
  *   1. https://dash.cloudflare.com → Workers & Pages → Create Worker.
  *   2. Pega este archivo como código y Deploy.
- *   3. Copia la URL (https://<nombre>.<tu-subdominio>.workers.dev).
+ *   3. (Opcional, para sitios con challenge) Settings → Bindings → Add
+ *      binding → Browser Rendering → nombre `BROWSER` → Deploy.
  *   4. En el lector: Opciones → Proxy CORS → pega
  *      https://<nombre>.<tu-subdominio>.workers.dev/?url={url} → Guardar.
  *
- * Nota: el plan gratuito de Workers permite 100 000 peticiones/día; para uso
- * personal es de sobra. La URL es pública (cualquiera podría usarla), así que
- * no la uses para datos sensibles ni le pongas secretos.
+ * Nota: el plan gratuito de Workers permite 100 000 peticiones/día; Browser
+ * Rendering tiene cuota propia. La URL es pública: no la uses para secretos.
  */
 
 const UA_DESKTOP =
@@ -30,7 +32,7 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
   'Access-Control-Allow-Headers': 'X-1409-Forward-Headers, Content-Type',
-  'Access-Control-Expose-Headers': 'X-1409-Final-Url, X-1409-Status',
+  'Access-Control-Expose-Headers': 'X-1409-Final-Url, X-1409-Status, X-1409-Render',
   'Access-Control-Max-Age': '86400',
 };
 
@@ -45,6 +47,10 @@ const ALLOWED_FORWARD = new Set([
   'renderingkind',
   'x-requested-with',
 ]);
+
+/** Señales de que el HTML es una página de challenge (no el artículo). */
+const CHALLENGE_RE =
+  /just a moment|performing security verification|cf-browser-verification|challenge-platform|cf_chl_|checking your browser|verify you are human|enable javascript and cookies/i;
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -89,7 +95,78 @@ function targetFromRequest(request) {
   }
 }
 
-async function proxy(request) {
+function isChallenge(html, status) {
+  // Un challenge de Cloudflare suele llegar como 403/503, pero también puede
+  // llegar como 200 con el HTML del challenge; mirar siempre las señales.
+  if (status >= 400 && status !== 403 && status !== 503) return false;
+  return CHALLENGE_RE.test(html.slice(0, 8000));
+}
+
+function buildUpstreamHeaders(forward) {
+  const headers = new Headers();
+  headers.set('User-Agent', forward['User-Agent'] || forward['user-agent'] || UA_DESKTOP);
+  headers.set('Accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8');
+  headers.set(
+    'Accept-Language',
+    forward['Accept-Language'] || forward['accept-language'] || 'es-ES,es;q=0.9,en;q=0.8',
+  );
+  for (const [k, v] of Object.entries(forward)) {
+    headers.set(k, v);
+  }
+  return headers;
+}
+
+async function fetchDirect(target, forward) {
+  try {
+    const upstream = await fetch(target.href, {
+      method: 'GET',
+      headers: buildUpstreamHeaders(forward),
+      redirect: 'follow',
+      cf: { cacheTtl: 60, cacheEverything: true },
+    });
+    const body = await upstream.text();
+    return {
+      html: body,
+      status: upstream.status,
+      contentType: upstream.headers.get('content-type') || 'text/html; charset=utf-8',
+      finalUrl: upstream.url || target.href,
+      rendered: false,
+    };
+  } catch (err) {
+    return { error: `No se pudo alcanzar el destino: ${err.message}` };
+  }
+}
+
+/** Resuelve un challenge de Cloudflare con un navegador headless (binding BROWSER). */
+async function fetchWithBrowser(env, target) {
+  if (!env || !env.BROWSER) return null;
+  try {
+    const page = await env.BROWSER.newPage();
+    try {
+      await page.goto(target.href, { waitUntil: 'networkidle0', timeout: 30000 });
+      // Dar margen a que Turnstile/challenge termine y la página real cargue.
+      await page.waitForFunction(
+        () => !/just a moment|performing security verification|checking your browser/i.test(document.title + ' ' + document.body.innerText.slice(0, 400)),
+        { timeout: 15000 },
+      ).catch(() => {});
+      const html = await page.content();
+      const finalUrl = page.url() || target.href;
+      return {
+        html,
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        finalUrl,
+        rendered: true,
+      };
+    } finally {
+      await page.close().catch(() => {});
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function proxy(request, env) {
   const target = targetFromRequest(request);
   if (!target) {
     return json(
@@ -99,46 +176,36 @@ async function proxy(request) {
   }
 
   const forward = parseForwardHeaders(request);
-  const headers = new Headers();
-  headers.set('User-Agent', forward['User-Agent'] || forward['user-agent'] || UA_DESKTOP);
-  headers.set('Accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8');
-  headers.set('Accept-Language', forward['Accept-Language'] || forward['accept-language'] || 'es-ES,es;q=0.9,en;q=0.8');
-  for (const [k, v] of Object.entries(forward)) {
-    headers.set(k, v);
+  let result = await fetchDirect(target, forward);
+  if (result.error) return json({ error: result.error }, 502);
+
+  // ¿Challenge de Cloudflare? Intentar con navegador headless si está el binding.
+  if (isChallenge(result.html, result.status)) {
+    const rendered = await fetchWithBrowser(env, target);
+    if (rendered && rendered.html && !isChallenge(rendered.html, rendered.status)) {
+      result = rendered;
+    }
   }
 
-  let upstream;
-  try {
-    upstream = await fetch(target.href, {
-      method: 'GET',
-      headers,
-      redirect: 'follow',
-      cf: { cacheTtl: 60, cacheEverything: true },
-    });
-  } catch (err) {
-    return json({ error: `No se pudo alcanzar el destino: ${err.message}` }, 502);
-  }
-
-  const body = await upstream.arrayBuffer();
   const out = new Headers(CORS_HEADERS);
-  const ct = upstream.headers.get('content-type');
-  if (ct) out.set('Content-Type', ct);
-  out.set('X-1409-Status', String(upstream.status));
-  out.set('X-1409-Final-Url', upstream.url || target.href);
+  out.set('Content-Type', result.contentType);
+  out.set('X-1409-Status', String(result.status));
+  out.set('X-1409-Final-Url', result.finalUrl);
+  out.set('X-1409-Render', result.rendered ? 'browser' : 'fetch');
   // El lector exige res.ok: normalizamos 3xx/4xx/5xx a 200 para que el HTML
   // (a veces con el artículo completo y solo un overlay de paywall) se procese.
   // El código real queda en X-1409-Status.
-  return new Response(body, { status: 200, headers: out });
+  return new Response(result.html, { status: 200, headers: out });
 }
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return json({ error: 'Solo GET' }, 405);
     }
-    return proxy(request);
+    return proxy(request, env);
   },
 };
