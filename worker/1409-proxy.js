@@ -290,12 +290,30 @@ function parseProxyUrl(raw) {
   return out;
 }
 
-async function solveDataDomeWith2Captcha({ captchaUrl, pageUrl, userAgent, apiKey, proxy }) {
+async function solveDataDomeWith2Captcha({ captchaUrl, pageUrl, userAgent, apiKey, proxy, browser }) {
+  // El `captchaUrl` debe ser `t=fe` (no `t=bv`). Si el HTML que dio DataDome a
+  // Browser Run traía `t=bv` (IP de Cloudflare marcada), pedimos a `browser`
+  // que cargue la página a través del proxy (IP no marcada) y extraiga de ahí
+  // la URL del captcha.
+  let finalCaptchaUrl = captchaUrl;
+  let finalUserAgent = userAgent;
+  let probe = null;
+  if (/[?&]t=bv(&|$)/.test(captchaUrl) && typeof browser === 'function') {
+    try {
+      probe = await browser();
+      if (probe && probe.captchaUrl && !/[?&]t=bv(&|$)/.test(probe.captchaUrl)) {
+        finalCaptchaUrl = probe.captchaUrl;
+        if (probe.userAgent) finalUserAgent = probe.userAgent;
+      }
+    } catch {
+      /* seguir con la URL original */
+    }
+  }
   const task = {
     type: 'DataDomeSliderTask',
     websiteURL: pageUrl,
-    captchaUrl,
-    userAgent,
+    captchaUrl: finalCaptchaUrl,
+    userAgent: finalUserAgent,
     ...(proxy || { proxyType: 'http', proxyAddress: '0.0.0.0', proxyPort: 80 }),
   };
   const createResp = await fetch('https://api.2captcha.com/createTask', {
@@ -336,7 +354,8 @@ async function solveDataDomeWith2Captcha({ captchaUrl, pageUrl, userAgent, apiKe
       const raw = String((resData.solution && resData.solution.cookie) || '');
       const m = raw.match(/datadome=([^;]+)/);
       if (!m) throw new Error('2captcha: respuesta sin cookie datadome');
-      return m[1];
+      // Si el captcha se resolvió a través del proxy, usamos también su UA.
+      return { cookie: m[1], userAgent: finalUserAgent };
     }
     // status === 'processing' → seguir esperando
   }
@@ -348,6 +367,97 @@ async function solveDataDomeWith2Captcha({ captchaUrl, pageUrl, userAgent, apiKe
  * inyectada y devuelve el HTML renderizado. Usa `env.BROWSER.script(...)`
  * con la librería Playwright (no necesita imports).
  */
+/** Ejecuta un script de Playwright en Browser Run y devuelve el JSON `result`. */
+async function runBrowserScript(env, code, timeout = 90000) {
+  if (!env || !env.BROWSER) return { error: 'Sin binding BROWSER' };
+  if (typeof env.BROWSER.script !== 'function') {
+    return { error: 'El binding no expone script() (¿compat date < 2026-03-24?)' };
+  }
+  const resp = await env.BROWSER.script(code, {
+    library: 'playwright',
+    timeout,
+    keepAlive: 120000,
+  });
+  const sessionId = resp.headers.get('cf-browser-session-id');
+  try {
+    if (!resp.ok) {
+      const { text } = await readActionResponse(resp);
+      return { error: `browser script HTTP ${resp.status} ${String(text || '').slice(0, 120)}` };
+    }
+    const { json: data, text } = await readActionResponse(resp);
+    if (!data) return { text };
+    const r = data.result ?? data;
+    if (r && typeof r === 'object' && !Array.isArray(r)) return r;
+    if (typeof r === 'string') return { html: r };
+    return { text };
+  } catch (err) {
+    return { error: String((err && err.message) || err).slice(0, 200) };
+  } finally {
+    if (sessionId && typeof env.BROWSER.closeSession === 'function') {
+      await env.BROWSER.closeSession(sessionId).catch(() => {});
+    }
+  }
+}
+
+/** Carga la página a través del proxy (IP no marcada) y devuelve la URL del
+ *  captcha DataDome (`t=fe`) y el User-Agent real del navegador. */
+async function probeDataDomeViaProxy(env, target, proxy) {
+  const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const code = `
+    async ({ page }) => {
+      const url = '${esc(target.href)}';
+      const p = ${JSON.stringify(proxy)};
+      const proxy = {
+        server: p.proxyType + '://' + p.proxyAddress + ':' + p.proxyPort,
+        ...(p.proxyLogin ? { username: p.proxyLogin } : {}),
+        ...(p.proxyPassword ? { password: p.proxyPassword } : {}),
+      };
+      const ctx = await page.context().browser().newContext({ proxy });
+      const pg = await ctx.newPage();
+      try {
+        await pg.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        await pg.waitForTimeout(4000);
+        const html = await pg.content();
+        return { html, ua: await pg.evaluate(() => navigator.userAgent) };
+      } finally {
+        await ctx.close();
+      }
+    }
+  `;
+  const r = await runBrowserScript(env, code, 90000);
+  if (!r || r.error) return r || { error: 'sin resultado' };
+  const captchaUrl = extractDataDomeCaptchaUrl(r.html || '');
+  return { captchaUrl, userAgent: r.ua };
+}
+
+/** Carga la página a través del proxy (IP no marcada) y devuelve el HTML. */
+async function fetchViaProxyBrowser(env, target, proxy, userAgent) {
+  const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const code = `
+    async ({ page }) => {
+      const url = '${esc(target.href)}';
+      const p = ${JSON.stringify(proxy)};
+      const proxy = {
+        server: p.proxyType + '://' + p.proxyAddress + ':' + p.proxyPort,
+        ...(p.proxyLogin ? { username: p.proxyLogin } : {}),
+        ...(p.proxyPassword ? { password: p.proxyPassword } : {}),
+      };
+      const ctx = await page.context().browser().newContext({ proxy });
+      const pg = await ctx.newPage();
+      try {
+        try { await pg.setUserAgent('${esc(userAgent || '')}'); } catch (e) {}
+        await pg.goto(url, { waitUntil: 'networkidle0', timeout: 45000 });
+        return { html: await pg.content(), url: pg.url() };
+      } finally {
+        await ctx.close();
+      }
+    }
+  `;
+  const r = await runBrowserScript(env, code, 90000);
+  if (!r || r.error) return r || { error: 'sin resultado' };
+  return { html: r.html, status: 200, contentType: 'text/html; charset=utf-8', finalUrl: r.url || target.href, rendered: true };
+}
+
 async function fetchWithDataDomeCookie(env, target, cookieValue, userAgent) {
   if (!env || !env.BROWSER) return { error: 'Sin binding BROWSER' };
   if (typeof env.BROWSER.script !== 'function') {
@@ -444,15 +554,18 @@ async function proxy(request, env) {
       const tBv = /[?&]t=bv(&|$)/.test(captchaUrl);
       if (tBv) captchaInfo = 'DataDome t=bv (IP marcada); probando 2captcha...';
       try {
-        const ddCookie = await solveDataDomeWith2Captcha({
+        const proxy = parseProxyUrl(env.CAPTCHA_PROXY);
+        const solved = await solveDataDomeWith2Captcha({
           captchaUrl,
           pageUrl: target.href,
           userAgent,
           apiKey: env.CAPTCHA_KEY,
-          proxy: parseProxyUrl(env.CAPTCHA_PROXY),
+          proxy,
+          browser: () => probeDataDomeViaProxy(env, target, proxy),
         });
         captchaInfo = '2captcha resuelto';
-        const loaded = await fetchWithDataDomeCookie(env, target, ddCookie, userAgent);
+        // La cookie está atada a la IP del proxy: recargamos a través de él.
+        const loaded = await fetchViaProxyBrowser(env, target, proxy, solved.userAgent);
         if (loaded && loaded.html && !isDataDome(loaded.html)) {
           result = loaded;
           captchaInfo = 'datadome resuelto';
