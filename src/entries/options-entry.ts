@@ -47,7 +47,13 @@ function bindCustomCorsProxyCard(): void {
   input.value = getCustomCorsProxy();
 
   saveBtn.addEventListener('click', () => {
-    const val = input.value.trim();
+    let val = input.value.trim();
+    // El campo es type="url": exige esquema y no acepta `{url}` ni `?url=...`
+    // como URL válida en algunos navegadores. Aceptamos plantillas sin esquema
+    // (ej. `1049.angelfrutaa.workers.dev/?url={url}`) añadiendo https://.
+    if (val && !/^[a-z][a-z0-9+.-]*:\/\//i.test(val)) {
+      val = `https://${val}`;
+    }
     setCustomCorsProxy(val);
     msg.textContent = val
       ? '✓ Proxy personalizado guardado en este navegador.'
