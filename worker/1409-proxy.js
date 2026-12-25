@@ -547,7 +547,9 @@ async function fetchWith2CaptchaScraper(env, target) {
     url: target.href,
     data_format: 'raw',
     format: 'json',
-    timeout: 60,
+    // El navegador de 2Captcha puede tardar ~50-60 s en pasar Cloudflare +
+    // DataDome; con 60 s a veces devolvía "timeout: task not completed".
+    timeout: 100,
   };
   let resp;
   try {
