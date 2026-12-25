@@ -660,7 +660,9 @@ async function fetchWith2CaptchaScraperRetry(env, target, tries = 2) {
     // 2Captcha; reintentamos una vez (el sync de 60 s da margen a que acabe).
     if (scraped && scraped.error && /timeout/i.test(scraped.error) && i < tries - 1) continue;
   }
-  return last || firstChallenge;
+  // Si 2Captcha devolvió un challenge/DataDome en algún intento, devolvemos
+  // ese HTML (el lector muestra el aviso) aunque el último intento fallara.
+  return firstChallenge || last;
 }
 
 // ---------------------------------------------------------------------------
