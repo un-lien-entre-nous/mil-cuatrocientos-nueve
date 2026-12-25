@@ -585,10 +585,14 @@ async function fetchWith2CaptchaScraper(env, target) {
       try { taskId = JSON.parse(dbg).response_id || ''; } catch { /* ignorar */ }
     }
   }
-  if (taskId && resp.status !== 200) {
-    const deadline = Date.now() + 70000;
+  // OJO: el sync responde 422 "timeout: task not completed" con el id en
+  // x-debug cuando vence `timeout`, y GET /tasks/result/:id devuelve el
+  // mismo 422 (la tarea ya terminó como error). Con timeout=100 s no hace
+  // falta polling salvo para un 408 explícito (tarea aún en curso).
+  if (taskId && resp.status === 408) {
+    const deadline = Date.now() + 30000;
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 5000));
+      await new Promise((r) => setTimeout(r, 4000));
       try {
         const r2 = await fetch(`https://scraper.2captcha.com/tasks/result/${encodeURIComponent(taskId)}`, {
           headers: { Authorization: `Bearer ${apiKey}` },
