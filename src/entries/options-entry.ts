@@ -45,6 +45,9 @@ function bindCustomCorsProxyCard(): void {
   if (!input || !saveBtn || !clearBtn || !msg) return;
 
   input.value = getCustomCorsProxy();
+  // Las plantillas con `{url}` no son URLs válidas para type="url" y el
+  // navegador puede bloquear/estilizar el envío; lo tratamos como texto.
+  input.type = 'text';
 
   saveBtn.addEventListener('click', () => {
     let val = input.value.trim();
