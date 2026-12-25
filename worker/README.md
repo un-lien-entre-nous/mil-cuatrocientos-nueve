@@ -120,7 +120,8 @@ y DataDome incluidos). Sirve para cualquier sitio con paywall/anti-bot.
      (`&tries=1..5` para ajustar). El Worker devuelve ese HTML tal cual (el
      lector muestra el aviso de verificación). Cada intento cuesta una página.
    - `X-1409-Captcha: scraper 2captcha: HTTP 401 ...` → error de 2Captcha
-     (API key, saldo, red); el Worker cae al flujo normal como respaldo.
+     (API key, saldo, red); el Worker devuelve un HTML vacío con el error en
+     la cabecera (no encadena el flujo lento de Browser Run + DataDome).
    - En el lector: si `SCRAPER=2captcha` está configurado, basta con la URL
      normal `https://1049.<tu-subdominio>.workers.dev/?url={url}`; si no,
      usa `...?url={url}&scraper=2captcha` en Opciones → Proxy CORS.

@@ -618,15 +618,17 @@ async function fetchWith2CaptchaScraper(env, target) {
  */
 async function fetchWith2CaptchaScraperRetry(env, target, tries = 2) {
   let last = null;
+  let firstChallenge = null;
   for (let i = 0; i < tries; i++) {
     const scraped = await fetchWith2CaptchaScraper(env, target);
     last = scraped;
     if (scraped && scraped.html && !isChallenge(scraped.html, scraped.status) && !isDataDome(scraped.html)) {
       return scraped;
     }
+    if (scraped && scraped.html && !firstChallenge) firstChallenge = scraped;
     if (scraped && scraped.error && /401|402|Balance|Unauthorized/i.test(scraped.error)) break;
   }
-  return last;
+  return last || firstChallenge;
 }
 
 // ---------------------------------------------------------------------------
@@ -676,8 +678,16 @@ async function proxy(request, env) {
       out0.set('X-1409-Captcha', isDataDome(scraped.html) ? 'scraper 2captcha: sigue DataDome' : `scraper 2captcha: sigue challenge (HTTP ${scraped.status})`);
       return new Response(scraped.html, { status: 200, headers: out0 });
     }
-    captchaInfo = (scraped && scraped.error) || 'scraper 2captcha: error';
-    // Error de 2Captcha (red, 401, 408...): cae al flujo normal como respaldo
+    // Error de 2Captcha (red, 401, 408...): no encadenamos el flujo normal
+    // (Browser Run + 2Captcha DataDome), que en este sitio tarda ~30 s y falla;
+    // devolvemos el error en la cabecera para verlo de inmediato.
+    const outErr = new Headers(CORS_HEADERS);
+    outErr.set('Content-Type', 'text/html; charset=utf-8');
+    outErr.set('X-1409-Status', '502');
+    outErr.set('X-1409-Final-Url', target.href);
+    outErr.set('X-1409-Render', 'scraper');
+    outErr.set('X-1409-Captcha', (scraped && scraped.error) || 'scraper 2captcha: error');
+    return new Response('<html><head><title>Error del scraper</title></head><body></body></html>', { status: 200, headers: outErr });
   }
 
   let result = await fetchDirect(target, forward);
