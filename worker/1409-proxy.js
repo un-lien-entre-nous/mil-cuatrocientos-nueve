@@ -564,23 +564,9 @@ async function fetchWith2CaptchaScraper(env, target) {
   } catch (err) {
     return { error: `scraper 2captcha: ${String((err && err.message) || err).slice(0, 160)}` };
   }
-  // 503 "Service overloaded": la cola de 2Captcha está llena; reintentar
-  // tras el Retry-After (si es razonable, <= 20 s).
-  if (resp.status === 503) {
-    const ra = Number(resp.headers && resp.headers.get('retry-after')) || 0;
-    if (ra > 0 && ra <= 20) {
-      await new Promise((r) => setTimeout(r, ra * 1000));
-      try {
-        resp = await fetch('https://scraper.2captcha.com/tasks/sync', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
-      } catch (err) {
-        return { error: `scraper 2captcha: ${String((err && err.message) || err).slice(0, 160)}` };
-      }
-    }
-  }
+  // 503 "Service overloaded": lo maneja el bucle de reintentos de
+  // fetchWith2CaptchaScraperRetry (no esperamos aquí el Retry-After de 60 s
+  // para no acercarnos al límite de 30 s de CPU del Worker gratuito).
   let data = null;
   try {
     data = await resp.json();
@@ -658,8 +644,7 @@ async function fetchWith2CaptchaScraperRetry(env, target, tries = 2) {
     }
     if (scraped && scraped.html && !firstChallenge) firstChallenge = scraped;
     if (scraped && scraped.error && /401|402|Balance|Unauthorized/i.test(scraped.error)) break;
-    // Con timeout=100 s la tarea ya ha tenido margen; solo reintentamos si
-    // 2Captcha se sobrecargó (503) o devolvió un challenge/DataDome.
+    // 503 "Service overloaded" (cola llena): reintentar ya, sin otro retry interno.
     if (scraped && scraped.error && /503|overloaded/i.test(scraped.error) && i < tries - 1) continue;
   }
   // Si 2Captcha devolvió un challenge/DataDome en algún intento, devolvemos
@@ -718,12 +703,14 @@ async function proxy(request, env) {
     // (Browser Run + 2Captcha DataDome), que en este sitio tarda ~30 s y falla;
     // devolvemos el error en la cabecera para verlo de inmediato.
     const outErr = new Headers(CORS_HEADERS);
+    // 502 real (no 200): el lector sigue con los proxies públicos y Jina en
+    // vez de quedarse con este HTML vacío.
     outErr.set('Content-Type', 'text/html; charset=utf-8');
     outErr.set('X-1409-Status', '502');
     outErr.set('X-1409-Final-Url', target.href);
     outErr.set('X-1409-Render', 'scraper');
     outErr.set('X-1409-Captcha', (scraped && scraped.error) || 'scraper 2captcha: error');
-    return new Response('<html><head><title>Error del scraper</title></head><body></body></html>', { status: 200, headers: outErr });
+    return new Response('<html><head><title>Error del scraper</title></head><body></body></html>', { status: 502, headers: outErr });
   }
 
   let result = await fetchDirect(target, forward);
