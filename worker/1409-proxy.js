@@ -548,9 +548,6 @@ async function fetchWith2CaptchaScraper(env, target) {
     data_format: 'raw',
     format: 'json',
     timeout: 100,
-    // Esperar a que el navegador de 2Captcha resuelva el challenge/DataDome
-    // y aparezca el <h1> del artículo (máx. 30 s; si no, devuelve lo que haya).
-    waitFor: { selector: 'h1' },
   };
   let resp;
   try {
@@ -565,25 +562,53 @@ async function fetchWith2CaptchaScraper(env, target) {
   } catch (err) {
     return { error: `scraper 2captcha: ${String((err && err.message) || err).slice(0, 160)}` };
   }
+  // 503 "Service overloaded": la cola de 2Captcha está llena; reintentar
+  // tras el Retry-After (si es razonable, <= 20 s).
+  if (resp.status === 503) {
+    const ra = Number(resp.headers && resp.headers.get('retry-after')) || 0;
+    if (ra > 0 && ra <= 20) {
+      await new Promise((r) => setTimeout(r, ra * 1000));
+      try {
+        resp = await fetch('https://scraper.2captcha.com/tasks/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+      } catch (err) {
+        return { error: `scraper 2captcha: ${String((err && err.message) || err).slice(0, 160)}` };
+      }
+    }
+  }
   let data = null;
   try {
     data = await resp.json();
   } catch {
     data = null;
   }
-  // 408 = timeout síncrono; la tarea sigue y el cuerpo trae response_id.
-  if (resp.status === 408 && data && data.response_id) {
-    const id = data.response_id;
-    for (let i = 0; i < 6; i++) {
+  // La tarea puede tardar ~1 min (DataDome + challenge). El sync espera
+  // `timeout` s y, si no ha terminado, responde 408 con `response_id`
+  // (o 422 "timeout: task not completed..." con el id en x-debug).
+  let taskId = resp.status === 408 && data && data.response_id ? data.response_id : '';
+  if (!taskId) {
+    const dbg = resp.headers && resp.headers.get('x-debug');
+    if (dbg) {
+      try { taskId = JSON.parse(dbg).response_id || ''; } catch { /* ignorar */ }
+    }
+  }
+  if (taskId && resp.status !== 200) {
+    for (let i = 0; i < 8; i++) {
       await new Promise((r) => setTimeout(r, 5000));
       try {
-        const r2 = await fetch(`https://scraper.2captcha.com/tasks/result/${encodeURIComponent(id)}`, {
+        const r2 = await fetch(`https://scraper.2captcha.com/tasks/result/${encodeURIComponent(taskId)}`, {
           headers: { Authorization: `Bearer ${apiKey}` },
         });
+        if (r2.status === 202) continue; // sigue en curso
         if (r2.ok) {
           data = await r2.json().catch(() => null);
           if (data) break;
         }
+        const j = await r2.json().catch(() => null);
+        if (j && j.status === 'error') { data = j; break; }
       } catch {
         /* reintentar */
       }
