@@ -548,6 +548,9 @@ async function fetchWith2CaptchaScraper(env, target) {
     data_format: 'raw',
     format: 'json',
     timeout: 100,
+    // Esperar a que el navegador de 2Captcha resuelva el challenge/DataDome
+    // y aparezca el <h1> del artículo (máx. 30 s; si no, devuelve lo que haya).
+    waitFor: { selector: 'h1' },
   };
   let resp;
   try {
