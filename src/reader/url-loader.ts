@@ -35,7 +35,7 @@ export class VerificationPageError extends Error {
 const VERIFICATION_TITLE_RE =
   /just a moment|performing security verification|checking your browser/i;
 const VERIFICATION_MARKER_RE =
-  /captcha-delivery\.com|cf-browser-verification|challenge-platform|datadome(?:\.com|\/)|dd\.datadome\.co/i;
+  /captcha-delivery\.com|cf-browser-verification|challenge-platform|dd\.datadome\.co/i;
 const VERIFICATION_PHRASE_RE =
   /verify you are human|enable javascript and cookies|performing security verification|checking your browser|hold tight while we|you have been blocked|access to this page has been denied|unusual traffic/i;
 
