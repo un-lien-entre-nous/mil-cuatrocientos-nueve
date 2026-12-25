@@ -528,6 +528,90 @@ async function fetchWithDataDomeCookie(env, target, cookieValue, userAgent) {
 }
 
 // ---------------------------------------------------------------------------
+// 2Captcha Scraper API (alternativa "cero configuración")
+// ---------------------------------------------------------------------------
+
+/**
+ * Pide a la Scraper API de 2Captcha que cargue la página (navegador + proxy
+ * residencial propios de 2Captcha; ellos resuelven Cloudflare/DataDome) y
+ * devuelve el HTML. Docs: https://2captcha.com/scraper/scraper-api/api
+ * `POST https://scraper.2captcha.com/tasks/sync` con Bearer <API key>.
+ * `timeout` en segundos (1-120). Si pasa el timeout, la tarea sigue viva y
+ * se consulta `GET /tasks/result/<response_id>`.
+ */
+async function fetchWith2CaptchaScraper(env, target) {
+  if (!env || !env.CAPTCHA_KEY) return { error: 'falta el secret CAPTCHA_KEY (2Captcha)' };
+  const apiKey = env.CAPTCHA_KEY;
+  const body = {
+    task_type: 'scrape',
+    url: target.href,
+    data_format: 'raw',
+    format: 'json',
+    timeout: 100,
+  };
+  let resp;
+  try {
+    resp = await fetch('https://scraper.2captcha.com/tasks/sync', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    return { error: `scraper 2captcha: ${String((err && err.message) || err).slice(0, 160)}` };
+  }
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch {
+    data = null;
+  }
+  // 408 = timeout síncrono; la tarea sigue y el cuerpo trae response_id.
+  if (resp.status === 408 && data && data.response_id) {
+    const id = data.response_id;
+    for (let i = 0; i < 6; i++) {
+      await new Promise((r) => setTimeout(r, 5000));
+      try {
+        const r2 = await fetch(`https://scraper.2captcha.com/tasks/result/${encodeURIComponent(id)}`, {
+          headers: { Authorization: `Bearer ${apiKey}` },
+        });
+        if (r2.ok) {
+          data = await r2.json().catch(() => null);
+          if (data) break;
+        }
+      } catch {
+        /* reintentar */
+      }
+    }
+  }
+  if (!data || typeof data !== 'object') {
+    return { error: `scraper 2captcha: HTTP ${resp.status} sin JSON` };
+  }
+  if (data.status === 'error' || !data.body) {
+    return {
+      error: `scraper 2captcha: HTTP ${resp.status} ${String(data.error || data.warning || data.status || 'sin body').slice(0, 200)}`,
+    };
+  }
+  // Con format=json el campo es `http_code`; con format=raw viene en x-debug_response.
+  let httpCode = Number(data.http_code) || 0;
+  if (!httpCode) {
+    const dbg = resp.headers && resp.headers.get('x-debug_response');
+    if (dbg) {
+      try { httpCode = Number(JSON.parse(dbg).http_code) || 0; } catch { /* ignorar */ }
+    }
+  }
+  return {
+    html: String(data.body),
+    status: httpCode || 200,
+    contentType: (data.headers && (data.headers['content-type'] || data.headers['Content-Type'])) || 'text/html; charset=utf-8',
+    finalUrl: target.href,
+    rendered: true,
+  };
+}
+
+// ---------------------------------------------------------------------------
 
 async function proxy(request, env) {
   const target = targetFromRequest(request);
@@ -540,11 +624,55 @@ async function proxy(request, env) {
 
   const forward = parseForwardHeaders(request);
   const userAgent = forward['User-Agent'] || forward['user-agent'] || UA_DESKTOP;
-  let result = await fetchDirect(target, forward);
-  if (result.error) return json({ error: result.error }, 502);
-
   let renderError = '';
   let captchaInfo = '';
+
+  // 0) Modo Scraper API de 2Captcha (?scraper=2captcha o secret SCRAPER=2captcha):
+  //    va ANTES del fetch directo para no gastar cuota de Browser Run y para que
+  //    un fallo de red del fetch directo no lo impida. Carga la página con el
+  //    navegador + proxy residencial de 2Captcha (resuelven Cloudflare/DataDome).
+  const scraperMode =
+    new URL(request.url).searchParams.get('scraper') || (env && env.SCRAPER) || '';
+  if (scraperMode === '2captcha') {
+    const scraped = await fetchWith2CaptchaScraper(env, target);
+    if (scraped && scraped.html && !isChallenge(scraped.html, scraped.status) && !isDataDome(scraped.html)) {
+      const out0 = new Headers(CORS_HEADERS);
+      out0.set('Content-Type', scraped.contentType);
+      out0.set('X-1409-Status', String(scraped.status));
+      out0.set('X-1409-Final-Url', scraped.finalUrl);
+      out0.set('X-1409-Render', 'scraper');
+      out0.set('X-1409-Captcha', 'scraper 2captcha');
+      return new Response(scraped.html, { status: 200, headers: out0 });
+    }
+    if (scraped && scraped.html) {
+      captchaInfo = isDataDome(scraped.html)
+        ? 'scraper 2captcha: sigue DataDome'
+        : `scraper 2captcha: sigue challenge (HTTP ${scraped.status})`;
+    } else {
+      captchaInfo = (scraped && scraped.error) || 'scraper 2captcha: error';
+    }
+    // cae al flujo normal (fetch + browser + 2captcha datadome) como respaldo
+  }
+
+  let result = await fetchDirect(target, forward);
+  const directError = result.error || '';
+  if (result.error) {
+    // Si el fetch directo falla (red), aún podemos intentar el navegador headless
+    // para sitios con challenge/DataDome, en vez de devolver 502 a secas.
+    if (!env || !env.BROWSER) return json({ error: result.error }, 502);
+    const rendered = await fetchWithBrowser(env, target, userAgent);
+    if (rendered && rendered.html && !rendered.error) {
+      if (!isChallenge(rendered.html, rendered.status) || isDataDome(rendered.html)) {
+        result = rendered;
+      } else {
+        renderError = `sigue challenge: ${(rendered.error || 'sin detalle').slice(0, 160)}`;
+        result = { html: rendered.html, status: rendered.status, contentType: rendered.contentType, finalUrl: rendered.finalUrl || target.href, rendered: true };
+      }
+    } else {
+      renderError = (rendered && rendered.error) || result.error;
+      result = { html: '', status: 403, contentType: 'text/html; charset=utf-8', finalUrl: target.href, rendered: false };
+    }
+  }
 
   // 1) ¿Challenge de Cloudflare? Intentar con navegador headless si está el binding.
   if (isChallenge(result.html, result.status)) {
@@ -604,6 +732,7 @@ async function proxy(request, env) {
   out.set('X-1409-Final-Url', result.finalUrl);
   out.set('X-1409-Render', result.rendered ? 'browser' : 'fetch');
   if (renderError) out.set('X-1409-Render-Error', renderError);
+  else if (directError) out.set('X-1409-Render-Error', directError);
   if (captchaInfo) out.set('X-1409-Captcha', captchaInfo);
   // El lector exige res.ok: normalizamos 3xx/4xx/5xx a 200 para que el HTML
   // (a veces con el artículo completo y solo un overlay de paywall) se procese.

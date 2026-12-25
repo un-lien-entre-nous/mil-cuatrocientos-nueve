@@ -95,6 +95,39 @@ challenge de Cloudflare. Con una API key de 2Captcha:
 - Si ves `ERROR_CAPTCHA_UNSOLVABLE` / `ERR_PROXY_CONNECTION_FAILED`, el proxy
   está bloqueado por DataDome o rechaza a 2Captcha (IP authorization).
 
+### Modo Scraper API de 2Captcha (recomendado: "abre solo", sin binding ni proxy)
+
+Alternativa que **no** necesita el binding `BROWSER` ni `CAPTCHA_PROXY`: el
+Worker llama a la **Scraper API** de 2Captcha, que carga la página con su
+propio navegador + proxy residencial y devuelve el HTML ya resuelto (Cloudflare
+y DataDome incluidos). Sirve para cualquier sitio con paywall/anti-bot.
+
+1. Secret **`CAPTCHA_KEY`** = tu API key de 2Captcha (el mismo del apartado
+   anterior). Si quieres que **todas** las peticiones del Worker pasen por la
+   Scraper API (abre solo sin tocar la URL), añade además el secret
+   **`SCRAPER`** = `2captcha` → **Deploy**.
+2. Sin el secret, actívalo por petición con `&scraper=2captcha` en la URL del
+   proxy del lector (Opción A) o en una prueba con `curl` (Opción B):
+   ```bash
+   curl -s -D - -o /tmp/eco.html \
+     "https://1049.<tu-subdominio>.workers.dev/?url=https%3A%2F%2Fwww.economist.com%2F&scraper=2captcha"
+   wc -c /tmp/eco.html
+   ```
+   - `X-1409-Render: scraper` y `X-1409-Captcha: scraper 2captcha` → OK
+     (el HTML debe pesar > 100 kB y contener el artículo).
+   - `X-1409-Captcha: scraper 2captcha: sigue DataDome` / `sigue challenge`
+     / `HTTP 401 ...` → el HTML no sirvió; el Worker cae al flujo normal
+     (Browser Run + DataDome) como respaldo y lo dice en la cabecera.
+   - En el lector: si `SCRAPER=2captcha` está configurado, basta con la URL
+     normal `https://1049.<tu-subdominio>.workers.dev/?url={url}`; si no,
+     usa `...?url={url}&scraper=2captcha` en Opciones → Proxy CORS.
+3. Coste: ~0,5–3 $ / 1000 páginas (se cobra por página cargada). El Worker
+   solo llama a la Scraper API en modo scraper; en modo normal sigue usando
+   `fetch` directo y solo recurre a Browser Run/2Captcha si hay challenge.
+4. En modo scraper **no** se usa `fetchDirect` antes: la petición va directa a
+   2Captcha, así que no gasta cuota de Browser Run ni depende de la IP de
+   Cloudflare.
+
 ## Configurar en el lector
 
 **Opciones → Proxy CORS (opcional)** → pega:
@@ -116,8 +149,9 @@ https://1049.<tu-subdominio>.workers.dev/?url={url}
   (DataDome, etc.) que un cliente estático no replica. Con Browser Run mejora
   bastante (challenges de Cloudflare) y con 2Captcha los DataDome con IP no
   marcada, pero no es magia.
-- 2Captcha cuesta ~1 $ / 1000 captchas; Browser Run tiene cuota mensual
-  gratuita. El Worker solo llama a cada uno cuando el HTML es un challenge o
-  un captcha.
+- 2Captcha cuesta ~1 $ / 1000 captchas; la Scraper API ~0,5–3 $ / 1000
+  páginas; Browser Run tiene cuota mensual gratuita. El Worker solo llama a
+  cada uno cuando el HTML es un challenge o un captcha (o siempre en modo
+  `SCRAPER=2captcha`).
 - Si algún día cambias de proveedor, sirve cualquier proxy que acepte
   `?url=` y reenvíe las cabeceras de `X-1409-Forward-Headers`.
