@@ -658,9 +658,9 @@ async function fetchWith2CaptchaScraperRetry(env, target, tries = 2) {
     }
     if (scraped && scraped.html && !firstChallenge) firstChallenge = scraped;
     if (scraped && scraped.error && /401|402|Balance|Unauthorized/i.test(scraped.error)) break;
-    // 422 "timeout: task not completed" sin response_id: la tarea sigue en
-    // 2Captcha; reintentamos una vez (el sync de 60 s da margen a que acabe).
-    if (scraped && scraped.error && /timeout/i.test(scraped.error) && i < tries - 1) continue;
+    // Con timeout=100 s la tarea ya ha tenido margen; solo reintentamos si
+    // 2Captcha se sobrecargó (503) o devolvió un challenge/DataDome.
+    if (scraped && scraped.error && /503|overloaded/i.test(scraped.error) && i < tries - 1) continue;
   }
   // Si 2Captcha devolvió un challenge/DataDome en algún intento, devolvemos
   // ese HTML (el lector muestra el aviso) aunque el último intento fallara.
