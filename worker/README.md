@@ -116,8 +116,11 @@ y DataDome incluidos). Sirve para cualquier sitio con paywall/anti-bot.
    - `X-1409-Render: scraper` y `X-1409-Captcha: scraper 2captcha` → OK
      (el HTML debe pesar > 100 kB y contener el artículo).
    - `X-1409-Captcha: scraper 2captcha: sigue DataDome` / `sigue challenge`
-     / `HTTP 401 ...` → el HTML no sirvió; el Worker cae al flujo normal
-     (Browser Run + DataDome) como respaldo y lo dice en la cabecera.
+     → 2Captcha devolvió igualmente la página bloqueada tras 3 intentos
+     (`&tries=1..5` para ajustar). El Worker devuelve ese HTML tal cual (el
+     lector muestra el aviso de verificación). Cada intento cuesta una página.
+   - `X-1409-Captcha: scraper 2captcha: HTTP 401 ...` → error de 2Captcha
+     (API key, saldo, red); el Worker cae al flujo normal como respaldo.
    - En el lector: si `SCRAPER=2captcha` está configurado, basta con la URL
      normal `https://1049.<tu-subdominio>.workers.dev/?url={url}`; si no,
      usa `...?url={url}&scraper=2captcha` en Opciones → Proxy CORS.

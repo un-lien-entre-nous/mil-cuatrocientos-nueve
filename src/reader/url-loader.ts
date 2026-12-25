@@ -7,7 +7,7 @@
  *     una SPA renderizada por cliente que devuelve un cascarón HTML vacío.
  */
 
-import { getHtmlPageHops } from '../bridge/cors-proxies';
+import { getCustomCorsProxy, getHtmlPageHops } from '../bridge/cors-proxies';
 import { extractArticleFromHtml, type ExtractedWebArticle } from './article-extractor';
 import { renderMarkdownDocument, renderPlainTextDocument } from './markdown-renderer';
 import type { BpcRule } from './paywall/bpc-rules';
@@ -335,8 +335,11 @@ export async function fetchUrlForReader(
     }
   }
 
-  // 1. Intento directo rápido (funciona en raw.githubusercontent.com, blogs estáticos con CORS *)
-  if (!hasProfileHeaders) {
+  // 1. Intento directo rápido (funciona en raw.githubusercontent.com, blogs estáticos con CORS *).
+  //    Solo si el usuario tiene un proxy CORS propio configurado: si no, el
+  //    navegador fallará por CORS en casi todos los dominios y solo añadiría
+  //    6,5 s de espera y un error confuso ("Failed to fetch").
+  if (!hasProfileHeaders && getCustomCorsProxy()) {
     try {
       onProgress?.(`Conectando con ${host}…`);
       const directRes = await fetch(targetUrl, { signal: AbortSignal.timeout(6500) });
@@ -397,10 +400,13 @@ export async function fetchUrlForReader(
         if (isVerificationPageHtml(errBody)) {
           lastHtmlWasVerification = true;
           errors.push(`Directo: página de verificación (HTTP ${directRes.status})`);
+        } else {
+          errors.push(`Directo: HTTP ${directRes.status}`);
         }
       }
-    } catch {
+    } catch (err) {
       // Bloqueo CORS esperado en la mayoría de dominios: pasamos a la cascada de proxies
+      errors.push(`Directo: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

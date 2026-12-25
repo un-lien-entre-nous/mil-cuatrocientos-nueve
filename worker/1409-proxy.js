@@ -611,6 +611,24 @@ async function fetchWith2CaptchaScraper(env, target) {
   };
 }
 
+/**
+ * Scraper API con reintento: a veces 2Captcha devuelve un challenge de
+ * Cloudflare o un captcha de DataDome (cambia de sesión/IP entre intentos).
+ * Hasta `tries` intentos, parando en cuanto el HTML no es challenge/captcha.
+ */
+async function fetchWith2CaptchaScraperRetry(env, target, tries = 2) {
+  let last = null;
+  for (let i = 0; i < tries; i++) {
+    const scraped = await fetchWith2CaptchaScraper(env, target);
+    last = scraped;
+    if (scraped && scraped.html && !isChallenge(scraped.html, scraped.status) && !isDataDome(scraped.html)) {
+      return scraped;
+    }
+    if (scraped && scraped.error && /401|402|Balance|Unauthorized/i.test(scraped.error)) break;
+  }
+  return last;
+}
+
 // ---------------------------------------------------------------------------
 
 async function proxy(request, env) {
@@ -634,7 +652,8 @@ async function proxy(request, env) {
   const scraperMode =
     new URL(request.url).searchParams.get('scraper') || (env && env.SCRAPER) || '';
   if (scraperMode === '2captcha') {
-    const scraped = await fetchWith2CaptchaScraper(env, target);
+    const tries = Number(new URL(request.url).searchParams.get('tries')) || 3;
+    const scraped = await fetchWith2CaptchaScraperRetry(env, target, Math.max(1, Math.min(5, tries)));
     if (scraped && scraped.html && !isChallenge(scraped.html, scraped.status) && !isDataDome(scraped.html)) {
       const out0 = new Headers(CORS_HEADERS);
       out0.set('Content-Type', scraped.contentType);
@@ -645,13 +664,20 @@ async function proxy(request, env) {
       return new Response(scraped.html, { status: 200, headers: out0 });
     }
     if (scraped && scraped.html) {
-      captchaInfo = isDataDome(scraped.html)
-        ? 'scraper 2captcha: sigue DataDome'
-        : `scraper 2captcha: sigue challenge (HTTP ${scraped.status})`;
-    } else {
-      captchaInfo = (scraped && scraped.error) || 'scraper 2captcha: error';
+      // 2Captcha devolvió un challenge/captcha tras los reintentos: lo
+      // devolvemos tal cual (el lector lo detecta y muestra el aviso), en vez
+      // de encadenar el flujo normal (Browser Run + DataDome), que tarda
+      // decenas de segundos y en este sitio ya sabemos que falla.
+      const out0 = new Headers(CORS_HEADERS);
+      out0.set('Content-Type', scraped.contentType);
+      out0.set('X-1409-Status', String(scraped.status));
+      out0.set('X-1409-Final-Url', scraped.finalUrl);
+      out0.set('X-1409-Render', 'scraper');
+      out0.set('X-1409-Captcha', isDataDome(scraped.html) ? 'scraper 2captcha: sigue DataDome' : `scraper 2captcha: sigue challenge (HTTP ${scraped.status})`);
+      return new Response(scraped.html, { status: 200, headers: out0 });
     }
-    // cae al flujo normal (fetch + browser + 2captcha datadome) como respaldo
+    captchaInfo = (scraped && scraped.error) || 'scraper 2captcha: error';
+    // Error de 2Captcha (red, 401, 408...): cae al flujo normal como respaldo
   }
 
   let result = await fetchDirect(target, forward);
