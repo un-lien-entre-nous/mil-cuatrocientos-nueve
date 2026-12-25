@@ -245,6 +245,7 @@ export async function fetchUrlForReader(
     bpcProfile !== null && Object.keys(bpcProfile.headers).length > 0;
   const errors: string[] = [];
   let lastHtmlWasVerification = false;
+  let sawRealArticleHtml = false;
 
   if (bpcRule && bpcProfile && hasProfileHeaders) {
     // Intento directo con cabeceras de perfil (útil si el sitio expone CORS abierto)
@@ -379,6 +380,7 @@ export async function fetchUrlForReader(
             errors.push('Directo: página de verificación');
           } else {
             lastHtmlWasVerification = false;
+            sawRealArticleHtml = true;
             const resolvedUrl = directRes.url || targetUrl;
             const extracted = extractArticleWithOptionalBpc(text, resolvedUrl, bpcRule);
             if (extracted.wordCount >= 20) {
@@ -459,6 +461,7 @@ export async function fetchUrlForReader(
         continue;
       }
       lastHtmlWasVerification = false;
+      sawRealArticleHtml = true;
 
       const article = extractArticleWithOptionalBpc(rawBody, resolvedUrl, bpcRule);
       if (article.wordCount >= 18) {
@@ -479,7 +482,12 @@ export async function fetchUrlForReader(
   const jinaDoc = await tryJinaReaderFallback(targetUrl);
   if (jinaDoc) return jinaDoc;
 
-  if (lastHtmlWasVerification) {
+  // Si algún hop devolvió una página de verificación (p. ej. el challenge de
+  // Cloudflare delante de DataDome), Jina también suele devolver otro challenge
+  // y el artículo no llegó: avisamos con los botones de abrir/pegar/reintentar.
+  // Si un hop llegó a devolver HTML real pero con pocas palabras, es un error
+  // de extracción, no una verificación.
+  if (lastHtmlWasVerification && !sawRealArticleHtml) {
     throw new VerificationPageError(targetUrl);
   }
 
