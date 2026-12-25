@@ -414,10 +414,8 @@ async function runBrowserScript(env, code, timeout = 90000) {
 /** Carga la página a través del proxy (IP no marcada) y devuelve la URL del
  *  captcha DataDome (`t=fe`) y el User-Agent real del navegador. */
 async function probeDataDomeViaProxy(env, target, proxy) {
-  const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   const code = `
-    async ({ page, browser }) => {
-      const url = '${esc(target.href)}';
+    async ({ browser }) => {
       const p = ${JSON.stringify(proxy)};
       const proxy = {
         server: p.proxyType + '://' + p.proxyAddress + ':' + p.proxyPort,
@@ -425,17 +423,12 @@ async function probeDataDomeViaProxy(env, target, proxy) {
         ...(p.proxyPassword ? { password: p.proxyPassword } : {}),
       };
       let ctx;
-      try {
-        ctx = await browser.newContext({ proxy });
-      } catch (e) {
-        return { error: 'newContext: ' + String(e && e.message || e) };
-      }
+      try { ctx = await browser.newContext({ proxy }); } catch (e) { return { error: 'newContext: ' + String(e && e.message || e) }; }
       try {
         const pg = await ctx.newPage();
-        await pg.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        await pg.goto(${JSON.stringify(target.href)}, { waitUntil: 'domcontentloaded', timeout: 30000 });
         await pg.waitForTimeout(7000);
-        const html = await pg.content();
-        return { html, ua: await pg.evaluate(() => navigator.userAgent) };
+        return { html: await pg.content(), ua: await pg.evaluate(() => navigator.userAgent) };
       } catch (e) {
         return { error: 'goto: ' + String(e && e.message || e).slice(0, 160) };
       } finally {
@@ -445,23 +438,21 @@ async function probeDataDomeViaProxy(env, target, proxy) {
   `;
   const r = await runBrowserScript(env, code, 90000);
   if (!r || r.error) return r || { error: 'sin resultado' };
-  const captchaUrl = extractDataDomeCaptchaUrl(r.html || '');
+  const html = r.html || '';
+  const captchaUrl = extractDataDomeCaptchaUrl(html);
   return {
     captchaUrl,
     userAgent: r.ua,
-    // diagnóstico compacto: estado del HTML obtenido vía proxy
-    htmlLen: (r.html || '').length,
-    title: ((r.html || '').match(/<title[^>]*>([^<]*)</i) || [])[1] || '',
-    cf: /just a moment|cf-browser-verification|challenge-platform/i.test(r.html || ''),
+    htmlLen: html.length,
+    title: (html.match(/<title[^>]*>([^<]*)</i) || [])[1] || '',
+    cf: /just a moment|cf-browser-verification|challenge-platform/i.test(html),
   };
 }
 
 /** Carga la página a través del proxy (IP no marcada) y devuelve el HTML. */
 async function fetchViaProxyBrowser(env, target, proxy, userAgent) {
-  const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   const code = `
-    async ({ page, browser }) => {
-      const url = '${esc(target.href)}';
+    async ({ browser }) => {
       const p = ${JSON.stringify(proxy)};
       const proxy = {
         server: p.proxyType + '://' + p.proxyAddress + ':' + p.proxyPort,
@@ -469,13 +460,13 @@ async function fetchViaProxyBrowser(env, target, proxy, userAgent) {
         ...(p.proxyPassword ? { password: p.proxyPassword } : {}),
       };
       const ctx = await browser.newContext({ proxy });
+      const pg = await ctx.newPage();
       try {
-        const pg = await ctx.newPage();
-        try { await pg.setUserAgent('${esc(userAgent || '')}'); } catch (e) {}
-        await pg.goto(url, { waitUntil: 'networkidle0', timeout: 45000 });
+        try { await pg.setUserAgent(${JSON.stringify(userAgent || '')}); } catch (e) {}
+        await pg.goto(${JSON.stringify(target.href)}, { waitUntil: 'networkidle0', timeout: 45000 });
         return { html: await pg.content(), url: pg.url() };
       } finally {
-        try { await ctx.close(); } catch (e) {}
+        await ctx.close();
       }
     }
   `;
@@ -602,7 +593,7 @@ async function proxy(request, env) {
           captchaInfo = 'datadome resuelto pero la página sigue mostrando el captcha';
         }
       } catch (err) {
-        captchaInfo = `2captcha: ${String((err && err.message) || err).slice(0, 160)}`;
+        captchaInfo = `2captcha: ${String((err && err.message) || err).slice(0, 360)}`;
       }
     }
   }
