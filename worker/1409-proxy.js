@@ -547,7 +547,7 @@ async function fetchWith2CaptchaScraper(env, target) {
     url: target.href,
     data_format: 'raw',
     format: 'json',
-    timeout: 100,
+    timeout: 60,
   };
   let resp;
   try {
@@ -587,7 +587,9 @@ async function fetchWith2CaptchaScraper(env, target) {
   }
   // La tarea puede tardar ~1 min (DataDome + challenge). El sync espera
   // `timeout` s y, si no ha terminado, responde 408 con `response_id`
-  // (o 422 "timeout: task not completed..." con el id en x-debug).
+  // (o 422 "timeout: task not completed..." con el id en x-debug). Si no
+  // hay id (p. ej. 422 "timeout" sin x-debug), no podemos consultarla:
+  // lo tratamos como error normal.
   let taskId = resp.status === 408 && data && data.response_id ? data.response_id : '';
   if (!taskId) {
     const dbg = resp.headers && resp.headers.get('x-debug');
@@ -596,19 +598,18 @@ async function fetchWith2CaptchaScraper(env, target) {
     }
   }
   if (taskId && resp.status !== 200) {
-    for (let i = 0; i < 8; i++) {
+    const deadline = Date.now() + 70000;
+    while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 5000));
       try {
         const r2 = await fetch(`https://scraper.2captcha.com/tasks/result/${encodeURIComponent(taskId)}`, {
           headers: { Authorization: `Bearer ${apiKey}` },
         });
         if (r2.status === 202) continue; // sigue en curso
-        if (r2.ok) {
-          data = await r2.json().catch(() => null);
-          if (data) break;
-        }
         const j = await r2.json().catch(() => null);
+        if (r2.ok && j) { data = j; break; }
         if (j && j.status === 'error') { data = j; break; }
+        if (j && j.status === 'expired') { data = j; break; }
       } catch {
         /* reintentar */
       }
@@ -655,6 +656,9 @@ async function fetchWith2CaptchaScraperRetry(env, target, tries = 2) {
     }
     if (scraped && scraped.html && !firstChallenge) firstChallenge = scraped;
     if (scraped && scraped.error && /401|402|Balance|Unauthorized/i.test(scraped.error)) break;
+    // 422 "timeout: task not completed" sin response_id: la tarea sigue en
+    // 2Captcha; reintentamos una vez (el sync de 60 s da margen a que acabe).
+    if (scraped && scraped.error && /timeout/i.test(scraped.error) && i < tries - 1) continue;
   }
   return last || firstChallenge;
 }
