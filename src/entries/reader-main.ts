@@ -34,7 +34,12 @@ import {
   type TocItem,
 } from '../reader/markdown-renderer';
 import { sanitizeHtmlFragment } from '../reader/html-sanitizer';
-import { fetchUrlForReader, normalizeUserUrl } from '../reader/url-loader';
+import { buildPastedDocumentRecord, looksLikeHtmlPaste } from '../reader/paste-parser';
+import {
+  VerificationPageError,
+  fetchUrlForReader,
+  normalizeUserUrl,
+} from '../reader/url-loader';
 import {
   saveDocumentRecord,
   getDocumentRecord,
@@ -1432,13 +1437,73 @@ function refreshStudySheetIfOpen(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Flujos de apertura: URL, ZIP OCR / Archivo local, Texto o Markdown
+// Flujos de apertura: URL, ZIP OCR / Archivo local, Texto, Markdown o HTML
 // ---------------------------------------------------------------------------
+
+const DEFAULT_COMPOSER_PLACEHOLDER = 'Pega un enlace, texto o Markdown, o suelta un archivo…';
+const PASTE_FALLBACK_PLACEHOLDER = 'Pega aquí el texto o el HTML del artículo…';
+
+function clearVerificationActions(statusEl: HTMLElement): void {
+  const parent = statusEl.parentElement;
+  if (!parent) return;
+  for (const el of Array.from(parent.querySelectorAll('[data-verification-actions="1"]'))) {
+    el.remove();
+  }
+}
+
+function renderVerificationActions(
+  statusEl: HTMLElement,
+  url: string,
+  pushHistory: boolean,
+): void {
+  clearVerificationActions(statusEl);
+
+  const actionsEl = document.createElement('div');
+  actionsEl.className = 'composer-feedback-actions';
+  actionsEl.dataset.verificationActions = '1';
+
+  const openTabBtn = document.createElement('button');
+  openTabBtn.type = 'button';
+  openTabBtn.className = 'composer-tool-btn';
+  openTabBtn.textContent = 'Abrir en pestaña nueva';
+  openTabBtn.addEventListener('click', () => {
+    window.open(url, '_blank', 'noopener');
+  });
+
+  const pasteBtn = document.createElement('button');
+  pasteBtn.type = 'button';
+  pasteBtn.className = 'composer-tool-btn';
+  pasteBtn.textContent = 'Pegar contenido';
+  pasteBtn.addEventListener('click', () => {
+    if (document.body.dataset.reading === '1') {
+      showHomeHub(false);
+    }
+    const input = $<HTMLTextAreaElement>('composerInput');
+    if (isLikelySingleUrlInput(input.value)) {
+      input.value = '';
+    }
+    input.placeholder = PASTE_FALLBACK_PLACEHOLDER;
+    input.dispatchEvent(new Event('input'));
+    input.focus();
+  });
+
+  const retryBtn = document.createElement('button');
+  retryBtn.type = 'button';
+  retryBtn.className = 'composer-tool-btn';
+  retryBtn.textContent = 'Reintentar';
+  retryBtn.addEventListener('click', () => {
+    void openExternalUrl(url, pushHistory);
+  });
+
+  actionsEl.append(openTabBtn, pasteBtn, retryBtn);
+  statusEl.insertAdjacentElement('afterend', actionsEl);
+}
 
 async function openExternalUrl(rawUrl: string, pushHistory = true): Promise<void> {
   const statusEl = $('composerStatus');
   const submitBtn = $<HTMLButtonElement>('composerSubmitBtn');
   statusEl.classList.remove('is-error');
+  clearVerificationActions(statusEl);
   submitBtn.disabled = true;
 
   try {
@@ -1451,6 +1516,7 @@ async function openExternalUrl(rawUrl: string, pushHistory = true): Promise<void
     });
 
     statusEl.textContent = '';
+    clearVerificationActions(statusEl);
     const now = Date.now();
     const host = new URL(loaded.finalUrl).hostname.replace(/^www\./, '');
     const record: StoredDocumentRecord = {
@@ -1471,13 +1537,22 @@ async function openExternalUrl(rawUrl: string, pushHistory = true): Promise<void
     };
 
     await saveDocumentRecord(record);
-    $<HTMLTextAreaElement>('composerInput').value = '';
+    const composerInput = $<HTMLTextAreaElement>('composerInput');
+    composerInput.value = '';
+    composerInput.placeholder = DEFAULT_COMPOSER_PLACEHOLDER;
+    composerInput.dispatchEvent(new Event('input'));
     activeUrlView = 'reader';
     renderDocumentIntoStage(record, { pushHistory });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     statusEl.classList.add('is-error');
     statusEl.textContent = msg;
+    if (err instanceof VerificationPageError) {
+      if (document.body.dataset.reading === '1') {
+        showHomeHub(false);
+      }
+      renderVerificationActions(statusEl, err.url, pushHistory);
+    }
     showPageNotice(msg.slice(0, 90));
   } finally {
     submitBtn.disabled = false;
@@ -1583,8 +1658,9 @@ async function handleUploadedFile(file: File): Promise<void> {
 
 async function openComposerInput(rawInput: string, customTitle?: string): Promise<void> {
   const trimmed = rawInput.trim();
+  const composerInput = $<HTMLTextAreaElement>('composerInput');
   if (!trimmed) {
-    $<HTMLTextAreaElement>('composerInput').focus();
+    composerInput.focus();
     return;
   }
 
@@ -1593,36 +1669,17 @@ async function openComposerInput(rawInput: string, customTitle?: string): Promis
     return;
   }
 
-  const now = Date.now();
-  const hasMarkdownSyntax =
-    /^(#{1,6}\s|>\s|[-*+]\s|\d+\.\s|```|\|.+\|)/m.test(trimmed) ||
-    /\*\*[^*]+\*\*|\$[^$]+\$/.test(trimmed);
-  const firstLine = trimmed
-    .split('\n')[0]!
-    .replace(/^[#>*-\s]+/, '')
-    .trim()
-    .slice(0, 80);
-  const fallbackTitle = customTitle || firstLine || 'Texto pegado';
+  const statusEl = $('composerStatus');
+  statusEl.classList.remove('is-error');
+  statusEl.textContent = '';
+  clearVerificationActions(statusEl);
 
-  const rendered = hasMarkdownSyntax
-    ? renderMarkdownDocument(trimmed, { fallbackTitle })
-    : renderPlainTextDocument(trimmed, fallbackTitle);
-
-  const record: StoredDocumentRecord = {
-    id: createNewDocId('paste'),
-    kind: hasMarkdownSyntax ? 'md' : 'txt',
-    title: rendered.title || fallbackTitle,
-    subtitle: 'Nota local',
-    rawContent: trimmed,
-    toc: rendered.toc,
-    wordCount: rendered.wordCount,
-    scrollProgress: 0,
-    createdAt: now,
-    updatedAt: now,
-  };
+  const record = buildPastedDocumentRecord(trimmed, { customTitle });
 
   await saveDocumentRecord(record);
-  $<HTMLTextAreaElement>('composerInput').value = '';
+  composerInput.value = '';
+  composerInput.placeholder = DEFAULT_COMPOSER_PLACEHOLDER;
+  composerInput.dispatchEvent(new Event('input'));
   renderDocumentIntoStage(record);
 }
 
@@ -1976,6 +2033,10 @@ async function boot(): Promise<void> {
       modeBadge.textContent = 'Enlace';
       modeBadge.classList.remove('is-hidden');
       submitLabel.textContent = 'Abrir URL';
+    } else if (looksLikeHtmlPaste(val)) {
+      modeBadge.textContent = 'HTML';
+      modeBadge.classList.remove('is-hidden');
+      submitLabel.textContent = 'Leer';
     } else {
       modeBadge.textContent = 'Texto';
       modeBadge.classList.remove('is-hidden');

@@ -599,6 +599,14 @@ body[data-reading='1'] .nav-btn {
   color: var(--r-danger);
 }
 
+.composer-feedback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px 10px;
+}
+
 /* ── Biblioteca Protagonista («Continuar leyendo») ── */
 .library-section {
   display: flex;

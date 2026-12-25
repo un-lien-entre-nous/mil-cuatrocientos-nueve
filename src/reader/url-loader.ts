@@ -19,6 +19,85 @@ export interface LoadedUrlDocument extends ExtractedWebArticle {
   via: string;
 }
 
+export class VerificationPageError extends Error {
+  readonly url: string;
+
+  constructor(url: string, message?: string) {
+    super(
+      message ??
+        'El sitio ha devuelto una página de verificación; ábrelo en una pestaña nueva o pega el texto.',
+    );
+    this.name = 'VerificationPageError';
+    this.url = url;
+  }
+}
+
+const VERIFICATION_TITLE_RE =
+  /just a moment|performing security verification|checking your browser/i;
+const VERIFICATION_MARKER_RE =
+  /captcha-delivery\.com|cf-browser-verification|challenge-platform/i;
+const VERIFICATION_PHRASE_RE =
+  /verify you are human|enable javascript and cookies|performing security verification|checking your browser/i;
+
+function countApproxWords(text: string): number {
+  const cleaned = text.trim();
+  if (!cleaned) return 0;
+  return cleaned.split(/\s+/).length;
+}
+
+export function isVerificationPageHtml(html: string): boolean {
+  if (!html || !html.trim()) return false;
+
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  if (titleMatch && VERIFICATION_TITLE_RE.test(titleMatch[1] ?? '')) {
+    return true;
+  }
+
+  if (VERIFICATION_MARKER_RE.test(html)) {
+    return true;
+  }
+
+  if (VERIFICATION_PHRASE_RE.test(html)) {
+    const visibleText = html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ');
+    if (countApproxWords(visibleText) < 400) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function isVerificationPageMarkdown(md: string): boolean {
+  if (!md || !md.trim()) return false;
+
+  const titleMatch = /^Title:\s*(.+)$/m.exec(md);
+  if (titleMatch && VERIFICATION_TITLE_RE.test(titleMatch[1] ?? '')) {
+    return true;
+  }
+
+  if (VERIFICATION_MARKER_RE.test(md)) {
+    return true;
+  }
+
+  const headingMatch = /^#\s+(.+)$/m.exec(md);
+  if (
+    headingMatch &&
+    VERIFICATION_TITLE_RE.test(headingMatch[1] ?? '') &&
+    countApproxWords(md) < 400
+  ) {
+    return true;
+  }
+
+  if (VERIFICATION_PHRASE_RE.test(md) && countApproxWords(md) < 400) {
+    return true;
+  }
+
+  return false;
+}
+
 export function normalizeUserUrl(raw: string): string {
   let clean = raw.trim();
   if (!clean) throw new Error('Escribe una dirección URL válida.');
@@ -80,7 +159,9 @@ async function tryWikipediaRestHtml(targetUrl: string): Promise<string | null> {
   }
 }
 
-async function tryJinaReaderFallback(targetUrl: string): Promise<LoadedUrlDocument | null> {
+export async function tryJinaReaderFallback(
+  targetUrl: string,
+): Promise<LoadedUrlDocument | null> {
   try {
     const jinaUrl = `https://r.jina.ai/${targetUrl}`;
     const res = await fetch(jinaUrl, {
@@ -90,6 +171,7 @@ async function tryJinaReaderFallback(targetUrl: string): Promise<LoadedUrlDocume
     if (!res.ok) return null;
     const raw = await res.text();
     if (!raw || raw.trim().length < 40) return null;
+    if (isVerificationPageMarkdown(raw)) return null;
 
     // Limpiar cabeceras de metadatos de Jina ("Title: ...\nURL Source: ...\nMarkdown Content:\n")
     let titleFromHeader = '';
@@ -162,6 +244,7 @@ export async function fetchUrlForReader(
   const hasProfileHeaders =
     bpcProfile !== null && Object.keys(bpcProfile.headers).length > 0;
   const errors: string[] = [];
+  let lastHtmlWasVerification = false;
 
   if (bpcRule && bpcProfile && hasProfileHeaders) {
     // Intento directo con cabeceras de perfil (útil si el sitio expone CORS abierto)
@@ -174,15 +257,27 @@ export async function fetchUrlForReader(
       if (directProfileRes.ok) {
         const text = await directProfileRes.text();
         if (text.trim().length > 0) {
-          const resolvedUrl = directProfileRes.url || targetUrl;
-          const extracted = extractArticleWithOptionalBpc(text, resolvedUrl, bpcRule);
-          if (extracted.wordCount >= 20) {
-            return {
-              ...extracted,
-              finalUrl: resolvedUrl,
-              via: `BPC · ${bpcProfile.label} · Directo`,
-            };
+          if (isVerificationPageHtml(text)) {
+            lastHtmlWasVerification = true;
+            errors.push(`BPC · ${bpcProfile.label} · Directo: página de verificación`);
+          } else {
+            lastHtmlWasVerification = false;
+            const resolvedUrl = directProfileRes.url || targetUrl;
+            const extracted = extractArticleWithOptionalBpc(text, resolvedUrl, bpcRule);
+            if (extracted.wordCount >= 20) {
+              return {
+                ...extracted,
+                finalUrl: resolvedUrl,
+                via: `BPC · ${bpcProfile.label} · Directo`,
+              };
+            }
           }
+        }
+      } else {
+        const errBody = await directProfileRes.text().catch(() => '');
+        if (isVerificationPageHtml(errBody)) {
+          lastHtmlWasVerification = true;
+          errors.push(`BPC · ${bpcProfile.label} · Directo: página de verificación`);
         }
       }
     } catch {
@@ -200,7 +295,13 @@ export async function fetchUrlForReader(
           signal: AbortSignal.timeout(11000),
         });
         if (!res.ok) {
-          errors.push(`${hop.name}: HTTP ${res.status}`);
+          const errBody = await res.text().catch(() => '');
+          if (isVerificationPageHtml(errBody)) {
+            lastHtmlWasVerification = true;
+            errors.push(`${hop.name}: página de verificación (HTTP ${res.status})`);
+          } else {
+            errors.push(`${hop.name}: HTTP ${res.status}`);
+          }
           continue;
         }
         const unwrapped = hop.unwrap
@@ -211,6 +312,12 @@ export async function fetchUrlForReader(
           errors.push(`${hop.name}: respuesta vacía`);
           continue;
         }
+        if (isVerificationPageHtml(rawBody)) {
+          lastHtmlWasVerification = true;
+          errors.push(`${hop.name}: página de verificación`);
+          continue;
+        }
+        lastHtmlWasVerification = false;
         const resolvedUrl = unwrapped.finalUrl || targetUrl;
         const article = extractArticleWithOptionalBpc(rawBody, resolvedUrl, bpcRule);
         if (article.wordCount >= 18) {
@@ -267,15 +374,27 @@ export async function fetchUrlForReader(
               via: 'Directo (.txt)',
             };
           }
-          const resolvedUrl = directRes.url || targetUrl;
-          const extracted = extractArticleWithOptionalBpc(text, resolvedUrl, bpcRule);
-          if (extracted.wordCount >= 20) {
-            return {
-              ...extracted,
-              finalUrl: resolvedUrl,
-              via: bpcProfile ? `BPC · ${bpcProfile.label} · Directo` : 'Directo',
-            };
+          if (isVerificationPageHtml(text)) {
+            lastHtmlWasVerification = true;
+            errors.push('Directo: página de verificación');
+          } else {
+            lastHtmlWasVerification = false;
+            const resolvedUrl = directRes.url || targetUrl;
+            const extracted = extractArticleWithOptionalBpc(text, resolvedUrl, bpcRule);
+            if (extracted.wordCount >= 20) {
+              return {
+                ...extracted,
+                finalUrl: resolvedUrl,
+                via: bpcProfile ? `BPC · ${bpcProfile.label} · Directo` : 'Directo',
+              };
+            }
           }
+        }
+      } else {
+        const errBody = await directRes.text().catch(() => '');
+        if (isVerificationPageHtml(errBody)) {
+          lastHtmlWasVerification = true;
+          errors.push(`Directo: página de verificación (HTTP ${directRes.status})`);
         }
       }
     } catch {
@@ -295,7 +414,13 @@ export async function fetchUrlForReader(
         signal: AbortSignal.timeout(11000),
       });
       if (!res.ok) {
-        errors.push(`${hop.name}: HTTP ${res.status}`);
+        const errBody = await res.text().catch(() => '');
+        if (isVerificationPageHtml(errBody)) {
+          lastHtmlWasVerification = true;
+          errors.push(`${hop.name}: página de verificación (HTTP ${res.status})`);
+        } else {
+          errors.push(`${hop.name}: HTTP ${res.status}`);
+        }
         continue;
       }
 
@@ -328,6 +453,13 @@ export async function fetchUrlForReader(
         };
       }
 
+      if (isVerificationPageHtml(rawBody)) {
+        lastHtmlWasVerification = true;
+        errors.push(`${hop.name}: página de verificación`);
+        continue;
+      }
+      lastHtmlWasVerification = false;
+
       const article = extractArticleWithOptionalBpc(rawBody, resolvedUrl, bpcRule);
       if (article.wordCount >= 18) {
         return {
@@ -346,6 +478,10 @@ export async function fetchUrlForReader(
   onProgress?.(`Extrayendo vista de lectura de ${host}…`);
   const jinaDoc = await tryJinaReaderFallback(targetUrl);
   if (jinaDoc) return jinaDoc;
+
+  if (lastHtmlWasVerification) {
+    throw new VerificationPageError(targetUrl);
+  }
 
   throw new Error(
     `No fue posible descargar esa URL desde el navegador (${errors.slice(0, 2).join(' · ') || 'bloqueo remoto'}). Puedes pegar el texto o configurar un proxy propio en Opciones.`,
